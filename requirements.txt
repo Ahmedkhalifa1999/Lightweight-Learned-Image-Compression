@@ -1,0 +1,10 @@
+# Pinned for reproducibility (§9.3). Set torch/torchvision to Kaggle's preinstalled versions.
+torch==2.15.0
+torchvision==0.29.2
+compressai==1.2.8
+numpy==1.26.4
+scipy==1.17.1
+pillow==13.0.0
+pytorch-msssim==1.0.0
+matplotlib==3.11.2
+tqdm==4.70.1
