@@ -33,7 +33,7 @@ Kaggle: refuse to run unless the GPU is TRAIN_GPU. --stop-after-hours saves late
 before the session limit. --resume continues from latest, elapsed_s included.
 
 --time-minutes: train with no validation or checkpoints, discard the first 2 minutes, print
-iterations per second (r_w). Then T = H / 56 and B = r_128 * T.
+iterations per second (r_w). Then budget(): T = (H - overhead) / slots and B = r_128 * T.
 """
 # Type hints are stored as text and not evaluated at runtime, so hints such as `int | None`
 # work on any Python 3 version.
@@ -60,8 +60,8 @@ from PIL import Image
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, Dataset
 
-from common import (DATA_DIR, RUNS_DIR, TRAIN_GPU, WIDTHS, Checkpoint, Reading, run_name,
-                    seed_everything)
+from common import (DATA_DIR, LAMBDAS, RUNS_DIR, TRAIN_GPU, WIDTHS, Checkpoint, Reading,
+                    run_name, seed_everything)
 
 # --- training settings (M1) -----------------------------------------------------------------
 SEED = 0
@@ -730,24 +730,39 @@ def time_throughput_parallel(width: int, gpus: Sequence[int] = (0, 1), lmbda: fl
                   [len(TIMING_PREFIX):]) for out in outputs]
 
 
-def budget(H_hours: float, r_128: float) -> tuple[float, int]:
-    """Compute the per-run training budget from M1: T = H / 56 and B = r_128 * T.
+def budget(H_hours: float, r_128: float, gpus: int = 1, overhead_hours: float = 3.0,
+           runs: int = len(WIDTHS) * len(LAMBDAS)) -> tuple[float, int]:
+    """Compute the per-run training budget of the M2 first pass.
+
+        T = (H - overhead) / ceil(runs / gpus),   B = r_128 * T
+
+    The M2 quota covers only the first pass; convergence (M3) has its own quota. Every run
+    trains for T hours: narrower widths reach B before T, and W128 reaches B at T. With two
+    GPUs, two runs train at once, so the runs take half as many slots of T hours.
 
     Args:
-        H_hours: GPU hours available for training until the end of Week 8.
-        r_128: W128's throughput from time_throughput(), in iterations per second.
+        H_hours: Kaggle GPU quota hours for M2, e.g. 30.
+        r_128: W128's throughput in iterations per second, timed with the same number of GPUs
+            as the runs will use (time_throughput() or time_throughput_parallel()).
+        gpus: GPUs training at once, 1 or 2.
+        overhead_hours: Quota used for anything but training time: the timing runs, session
+            start-up (installing packages), validation, checkpoints and a safety margin.
+        runs: Number of runs; default the 12 of the MVP (3 widths x 4 lambdas).
 
     Returns:
         (T_hours, B): training hours per run, and the number of iterations W128 completes in
-        that time. Example: budget(672, 5.0) == (12.0, 216000).
+        that time. Example: budget(30, 8.5) == (2.25, 68850);
+        budget(30, 8.5, gpus=2) == (4.5, 137700).
 
     Raises:
-        ValueError: H_hours or r_128 is not positive.
+        ValueError: r_128 or gpus is not positive, or the overhead leaves no time to train.
     """
-    if H_hours <= 0 or r_128 <= 0:
-        raise ValueError("H_hours and r_128 must be positive")
-    # 56 = 2 * 28: M1 gives half of H to a first pass over all 28 planned runs.
-    T_hours = H_hours / 56
+    if r_128 <= 0 or gpus <= 0:
+        raise ValueError("r_128 and gpus must be positive")
+    if H_hours <= overhead_hours:
+        raise ValueError(f"H_hours={H_hours} leaves no time after {overhead_hours} h overhead")
+    slots = math.ceil(runs / gpus)  # rounds of runs trained one after another
+    T_hours = (H_hours - overhead_hours) / slots
     return T_hours, round(r_128 * T_hours * 3600)  # it/s * seconds; 3600 s per hour
 
 

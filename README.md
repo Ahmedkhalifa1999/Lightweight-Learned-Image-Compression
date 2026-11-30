@@ -26,7 +26,7 @@ Each file's docstring has its spec. Every script also works as an import:
 | `train_parallel(width, lmbdas, gpus, B, T_hours, ...)`: one λ per GPU | `train.py` |
 | `time_throughput(width, lmbda, minutes, gpu)` → it/s | `train.py` |
 | `time_throughput_parallel(width, gpus, lmbda, minutes)` → it/s per GPU | `train.py` |
-| `budget(H_hours, r_128)` → (T_hours, B) | `train.py` |
+| `budget(H_hours, r_128, gpus, overhead_hours)` → (T_hours, B) | `train.py` |
 | `evaluate(models, dataset)` → rows | `evaluate.py` |
 | `bd_rate(...)`, `bd_tables(dataset)` → rows | `bdrate.py` |
 | `plot_rd(dataset)` → PDF paths | `plots.py` |
@@ -101,7 +101,8 @@ is kept as the output. Copy the `B` and `T` checkpoints back to `runs/` for eval
 
 1. `python prepare_data.py ...`
 2. Timing: `python train.py --width W --lmbda 0.0067 --time-minutes 30 [--gpus 0 1]` for
-   W = 32, 64 and 128. Then T = H/56 and B = r_128 · T.
+   W = 32, 64 and 128. Then `budget(30, r_128, gpus)`: T = (H − overhead) / slots and
+   B = r_128 · T, with H = the 30 h M2 quota and 12 slots on one GPU or 6 on two.
 3. 12 runs in the order W64, W32, W128: one at a time on one GPU, or two λ of the same width
    at a time on two.
 4. `evaluate.py`, then `bdrate.py`, then `plots.py`.
