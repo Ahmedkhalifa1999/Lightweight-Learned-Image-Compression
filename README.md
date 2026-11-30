@@ -56,6 +56,10 @@ the previous session's output attached:
    python train.py --width 64 --lmbda 0.0035 --B <B> --T-hours <T> --resume --stop-after-hours 11.5
 ```
 
+In the **first session** of a run, leave out the `cp` line and `--resume`: `--resume` without a
+saved `latest.pth.tar` raises `FileNotFoundError`, and leaving it out once one exists raises
+`FileExistsError`, so a run can't be overwritten by mistake.
+
 Or from Python, in the same notebook (put `repo` first on the path, since Kaggle also has an
 unrelated `evaluate` package installed):
 
@@ -65,11 +69,11 @@ os.environ["DATA_DIR"] = "/kaggle/input/<data>"
 os.environ["RUNS_DIR"] = "/kaggle/working/runs"
 sys.path.insert(0, "repo")
 from train import train
-train(64, 0.0035, B=216000, T_hours=12, resume=True, stop_after_hours=11.5)
+train(64, 0.0035, B=216000, T_hours=12, resume=True, stop_after_hours=11.5)  # resume=False in the first session
 ```
 
 Set the environment variables before the import, because `common.py` reads them on import.
-Leave out the `cp` line in the first session. Run it with "Save & Run All" so `/kaggle/working`
+Run it with "Save & Run All" so `/kaggle/working`
 is kept as the output. Copy the `B` and `T` checkpoints back to `runs/` for evaluation.
 
 ## Order
