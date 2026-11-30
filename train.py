@@ -27,6 +27,8 @@ Checkpoints (keys in common.py):
   T    when elapsed_s >= --T-hours (elapsed_s excludes validation and checkpoint writing)
   end  converged or cap (--phase converge, M3)
   If training converges before B or T, the final state is also saved as that checkpoint.
+  B, T and end also get <reading>_weights.pth.tar: the same model without the optimizer and
+  scheduler states (common.Weights), a third of the size, for evaluation.
 First pass (M2) stops once both B and T exist.
 
 Kaggle: refuse to run unless the GPU is TRAIN_GPU. --stop-after-hours saves latest and exits
@@ -61,7 +63,7 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, Dataset
 
 from common import (DATA_DIR, LAMBDAS, RUNS_DIR, TRAIN_GPU, WIDTHS, Checkpoint, Reading,
-                    run_name, seed_everything)
+                    Weights, run_name, seed_everything)
 
 # --- training settings (M1) -----------------------------------------------------------------
 SEED = 0
@@ -459,19 +461,27 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
     watch = Stopwatch(device, elapsed_s)
 
     def save(reading: Reading) -> None:
-        """Write <reading>.pth.tar with the current state. Call with the stopwatch stopped."""
-        ckpt: Checkpoint = {
+        """Write <reading>.pth.tar with the current state, and for B, T and end also
+        <reading>_weights.pth.tar without the optimizer and scheduler states (for evaluation).
+        Call with the stopwatch stopped."""
+        weights: Weights = {
             "state_dict": model.state_dict(), "N": WIDTHS[width][0], "M": WIDTHS[width][1],
             "width": width, "lmbda": lmbda, "iteration": iteration, "reading": reading,
             "gpu_name": gpu_name, "elapsed_s": watch.total,
+        }
+        if reading != "latest":
+            # Written first: a full checkpoint on disk then always has its weights file too.
+            _save_atomic(weights, run_dir / f"{reading}_weights.pth.tar")
+        ckpt: Checkpoint = {
+            **weights,
             "optimizer": optimizer.state_dict(), "aux_optimizer": aux_optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
         }
         _save_atomic(ckpt, run_dir / f"{reading}.pth.tar")
         if reading != "latest":
             saved.add(reading)
-            print(f"  saved {reading}.pth.tar at iteration {iteration}, "
-                  f"{watch.total / 3600:.3f} h")
+            print(f"  saved {reading}.pth.tar and {reading}_weights.pth.tar at iteration "
+                  f"{iteration}, {watch.total / 3600:.3f} h")
 
     def save_final() -> None:
         """Converged or capped: write end, plus B and T if they are still missing."""

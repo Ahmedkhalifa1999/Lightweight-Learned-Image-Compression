@@ -48,11 +48,12 @@ TRAIN_GPU = "Tesla T4"
 Reading = Literal["B", "T", "end", "latest"]
 
 
-class Checkpoint(TypedDict):
-    """Dict saved with torch.save at RUNS_DIR/<run_name>/<reading>.pth.tar.
+class Weights(TypedDict):
+    """Dict saved with torch.save at RUNS_DIR/<run_name>/<reading>_weights.pth.tar.
 
-    Written by train.py, read by load_model() and by train.py when resuming.
-    The optimizer/scheduler states are needed only for resuming.
+    The trained model and its description, without the optimizer and scheduler states: all
+    that load_model() reads. train.py writes one next to each B, T and end checkpoint; it is
+    about a third of the size, so it is the file to download for evaluation.
     """
 
     state_dict: dict[str, torch.Tensor]  # model.state_dict(): the trained weights
@@ -64,6 +65,15 @@ class Checkpoint(TypedDict):
     reading: Reading           # which checkpoint this is
     gpu_name: str              # torch.cuda.get_device_name() of the session that wrote it
     elapsed_s: float           # training time only: excludes validation and checkpoint writing
+
+
+class Checkpoint(Weights):
+    """Dict saved with torch.save at RUNS_DIR/<run_name>/<reading>.pth.tar.
+
+    Weights plus the optimizer and scheduler states, which are needed only for resuming.
+    Written by train.py, read by train.py when resuming; load_model() reads it too.
+    """
+
     optimizer: dict[str, Any]       # state_dict() of the Adam optimizer for the main loss
     aux_optimizer: dict[str, Any]   # state_dict() of the Adam optimizer for CompressAI's aux loss
     scheduler: dict[str, Any]       # state of the plateau LR schedule and stopping rule
@@ -130,14 +140,16 @@ def load_model(spec: str | Path, device: str | torch.device = "cpu") -> tuple[Sc
 
     Use it for every learned model that is evaluated, so all of them are loaded the same way:
 
-        model, info = load_model("runs/w64_l0.0035/B.pth.tar")
+        model, info = load_model("runs/w64_l0.0035/B_weights.pth.tar")
         model, info = load_model("bmshj2018-q3")
         out = model.compress(x)   # x: float tensor (1, 3, H, W) in [0, 1], H and W multiples of 64
 
     Args:
         spec: "bmshj2018-q1" to "bmshj2018-q4" for CompressAI's pretrained scale-hyperprior
             (MSE) models, which downloads their weights on first use. Anything else is read
-            as the path of a checkpoint written by train.py (see Checkpoint).
+            as the path of a file written by train.py: <reading>_weights.pth.tar (see
+            Weights) or the full <reading>.pth.tar (see Checkpoint). Both give the same
+            model and info.
         device: Device to move the model to. Evaluation uses the CPU.
 
     Returns:
@@ -148,7 +160,7 @@ def load_model(spec: str | Path, device: str | torch.device = "cpu") -> tuple[Sc
     Raises:
         ValueError: A pretrained quality outside 1-4 (only those match our lambdas).
         FileNotFoundError: The checkpoint path does not exist.
-        KeyError: The checkpoint lacks a key listed in Checkpoint.
+        KeyError: The file lacks a key listed in Weights.
     """
     spec = str(spec)  # accept a Path as well as a string
     if spec.startswith("bmshj2018-q"):

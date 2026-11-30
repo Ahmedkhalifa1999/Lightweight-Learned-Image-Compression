@@ -95,7 +95,9 @@ prefixed `[gpu0]` / `[gpu1]`. Always pair runs of the same width, and time with 
 train in. Use either one GPU or two for the whole study, not a mix.
 
 Run it with "Save & Run All" so `/kaggle/working`
-is kept as the output. Copy the `B` and `T` checkpoints back to `runs/` for evaluation.
+is kept as the output. For evaluation, copy `B_weights.pth.tar` and `T_weights.pth.tar` of
+each run to `runs/<run>/`: the trained model without the optimizer states, a third of the
+size of `B.pth.tar` / `T.pth.tar`. `load_model()` reads either and gives the same model.
 
 ## Order
 
