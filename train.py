@@ -4,6 +4,15 @@ Start from CompressAI's examples/train.py.
     python train.py --width 64 --lmbda 0.0035 --B 216000 --T-hours 12 [--resume]
     python train.py --width 64 --lmbda 0.0067 --time-minutes 30        # Week-4 timing
 
+Two GPUs (Kaggle "GPU T4 x2"): give one lambda per GPU. Both runs have the same width, so
+they share the machine's CPUs the same way, and each gets half the data workers:
+
+    python train.py --width 64 --lmbda 0.0018 0.0035 --gpus 0 1 --B 216000 --T-hours 12
+    python train.py --width 64 --lmbda 0.0067 --time-minutes 30 --gpus 0 1   # timing, paired
+
+Use the same --gpus for the timing as for the runs, so r_w is measured under the conditions
+the runs train in.
+
 Training (M1): Adam 1e-4, batch 8, random 256x256 crops from the DIV2K memmap (seed 0, no
 flips), loss = lambda * 255^2 * MSE + bpp. Aux loss: separate Adam at 1e-3; clip grad norm 1.0.
 
@@ -36,9 +45,11 @@ import json
 import math
 import os
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 import numpy as np
 import torch
@@ -66,7 +77,8 @@ PLATEAU_PATIENCE = 5         # validations without improvement before halving th
 PLATEAU_THRESHOLD = 1e-3     # "improved" = at least 0.1% below the best val loss so far
 MAX_HALVINGS = 3             # the next plateau after the 3rd halving means converged
 WARMUP_S = 120               # timing mode: seconds discarded before measuring
-NUM_WORKERS = min(4, os.cpu_count() or 1)  # Kaggle gives 4 CPU cores
+MAX_WORKERS = 4              # data workers for a run alone on the machine (Kaggle: 4 CPU cores)
+TIMING_PREFIX = "r_w="       # timing mode's result line, read back by time_throughput_parallel
 
 LOG_COLUMNS = ["iteration", "elapsed_s", "wall_s", "lr", "it_per_s",
                "train_loss", "train_bpp", "train_mse", "aux_loss",
@@ -113,18 +125,23 @@ class DIV2KCrops(Dataset[torch.Tensor]):
         return torch.from_numpy(batch)
 
 
-def _make_loader(start_iteration: int) -> DataLoader[torch.Tensor]:
+def default_workers(concurrent_runs: int = 1) -> int:
+    """Data workers per run: the CPU cores split evenly between the runs, at most MAX_WORKERS."""
+    return max(1, min(MAX_WORKERS, (os.cpu_count() or 1) // concurrent_runs))
+
+
+def _make_loader(start_iteration: int, num_workers: int) -> DataLoader[torch.Tensor]:
     """Batches for iterations start_iteration, start_iteration + 1, ... up to the cap."""
     return DataLoader(
         DIV2KCrops(),
         batch_size=None,  # each item is already a batch
         sampler=range(start_iteration, MAX_ITERATIONS),  # in order: item = iteration number
-        num_workers=NUM_WORKERS,
+        num_workers=num_workers,
         pin_memory=True,
-        prefetch_factor=4 if NUM_WORKERS > 0 else None,
+        prefetch_factor=4 if num_workers > 0 else None,
         # fork: workers start instantly and need no re-import (Python 3.14 defaults to
         # forkserver). Safe with CUDA in the parent because the workers never touch the GPU.
-        multiprocessing_context="fork" if NUM_WORKERS > 0 and os.name == "posix" else None,
+        multiprocessing_context="fork" if num_workers > 0 and os.name == "posix" else None,
     )
 
 
@@ -146,16 +163,21 @@ def _load_val(device: torch.device) -> torch.Tensor:
 
 
 # --- model, optimizers, one training step ----------------------------------------------------
-def _train_device() -> torch.device:
-    """The training GPU. Refuses anything but TRAIN_GPU so equal-time comparisons are fair."""
+def _train_device(gpu: int = 0) -> torch.device:
+    """GPU number `gpu`. Refuses anything but TRAIN_GPU so equal-time comparisons are fair."""
     if not torch.cuda.is_available():
         raise RuntimeError(f"no CUDA GPU; training must run on a {TRAIN_GPU}")
-    name = torch.cuda.get_device_name(0)
+    if not 0 <= gpu < torch.cuda.device_count():
+        raise ValueError(f"gpu={gpu}, but there are {torch.cuda.device_count()} GPU(s)")
+    device = torch.device("cuda", gpu)
+    name = torch.cuda.get_device_name(device)
     if name != TRAIN_GPU:
-        raise RuntimeError(f"GPU is {name!r}; training must run on a {TRAIN_GPU!r}")
+        raise RuntimeError(f"GPU {gpu} is {name!r}; training must run on a {TRAIN_GPU!r}")
+    # Make it the current GPU, so code that uses "the current GPU" (e.g. pin_memory) uses it.
+    torch.cuda.set_device(device)
     # Fixed input shapes, so let cuDNN pick the fastest convolution algorithms once.
     torch.backends.cudnn.benchmark = True
-    return torch.device("cuda:0")
+    return device
 
 
 def _build(width: int, device: torch.device
@@ -299,20 +321,27 @@ class Stopwatch:
         return self.total + (time.perf_counter() - self.t0 if self.t0 is not None else 0.0)
 
 
-def _gpu_stats() -> tuple[float, float]:
-    """(SM clock in MHz, utilization in %) of GPU 0 from nvidia-smi; NaN if unavailable.
+def _gpu_stats(device: torch.device) -> tuple[float, float]:
+    """(SM clock in MHz, utilization in %) of `device` from nvidia-smi; NaN if unavailable.
 
-    nvidia-smi's utilization covers roughly the last second, so call it right after training
-    pauses to describe training rather than validation.
+    The GPU is found by its UUID: nvidia-smi's numbering need not match torch's, and it
+    ignores CUDA_VISIBLE_DEVICES. nvidia-smi's utilization covers roughly the last second, so
+    call it right after training pauses to describe training rather than validation.
     """
+    if device.type != "cuda":
+        return math.nan, math.nan
     try:
+        uuid = str(torch.cuda.get_device_properties(device).uuid)
         out = subprocess.run(
-            ["nvidia-smi", "-i", "0", "--query-gpu=clocks.sm,utilization.gpu",
+            ["nvidia-smi", "--query-gpu=uuid,clocks.sm,utilization.gpu",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10, check=True).stdout
-        clock, util = (float(v) for v in out.strip().split(","))
-        return clock, util
-    except (OSError, subprocess.SubprocessError, ValueError):
+        for line in out.strip().splitlines():  # one line per GPU: "GPU-<uuid>, clock, util"
+            gpu_uuid, clock, util = (v.strip() for v in line.split(","))
+            if uuid in gpu_uuid:
+                return float(clock), float(util)
+        return math.nan, math.nan
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
         return math.nan, math.nan
 
 
@@ -337,7 +366,8 @@ def _save_atomic(obj: Any, path: Path) -> None:
 # --- public functions ------------------------------------------------------------------------
 def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None = None,
           phase: Literal["first", "converge"] = "first", resume: bool = False,
-          stop_after_hours: float | None = None) -> Path:
+          stop_after_hours: float | None = None, gpu: int = 0,
+          num_workers: int | None = None) -> Path:
     """Train one run, or continue it, writing checkpoints to RUNS_DIR/<run_name>/.
 
     Call it once per Kaggle session with resume=True from the second session on:
@@ -361,14 +391,17 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
         phase: "first" for the M2 first pass, "converge" to train on toward convergence (M3).
         resume: Continue from latest.pth.tar (weights, optimizers, schedule, elapsed time).
         stop_after_hours: Wall-clock limit for this call, e.g. just under a Kaggle session.
+        gpu: Which GPU to train on. To train two runs at once, use train_parallel().
+        num_workers: Data-loading processes; default default_workers(), i.e. all the
+            machine's cores up to MAX_WORKERS. train_parallel() passes a share of them.
 
     Returns:
         The run folder, RUNS_DIR/<run_name>.
 
     Raises:
         RuntimeError: The GPU is not common.TRAIN_GPU.
-        ValueError: width is not 32, 64 or 128; phase="first" without B and T_hours; or
-            latest.pth.tar belongs to a different width or lambda.
+        ValueError: width is not 32, 64 or 128; phase="first" without B and T_hours;
+            no GPU number `gpu`; or latest.pth.tar belongs to a different width or lambda.
         FileNotFoundError: resume=True but there is no latest.pth.tar.
         FileExistsError: resume=False but the run already has a latest.pth.tar.
     """
@@ -377,8 +410,9 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
         raise ValueError('phase="first" needs both B and T_hours')
     if width not in WIDTHS:
         raise ValueError(f"width must be one of {sorted(WIDTHS)}, got {width}")
-    device = _train_device()
+    device = _train_device(gpu)
     gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else str(device)
+    workers = default_workers() if num_workers is None else num_workers
 
     run_dir = RUNS_DIR / run_name(width, lmbda)
     latest = run_dir / "latest.pth.tar"
@@ -453,9 +487,9 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
     interval_it, interval_s = iteration, elapsed_s
 
     model.train()
-    print(f"training {run_dir.name} (N, M = {WIDTHS[width]}) on {gpu_name}, phase {phase!r}, "
-          f"B={B}, T={T_hours} h, {NUM_WORKERS} data workers")
-    for batch in _make_loader(iteration):
+    print(f"training {run_dir.name} (N, M = {WIDTHS[width]}) on {device} ({gpu_name}), "
+          f"phase {phase!r}, B={B}, T={T_hours} h, {workers} data workers")
+    for batch in _make_loader(iteration, workers):
         watch.start()  # no-op while running; restarts after each pause
         x = _to_model_input(batch, device)
         sums += _train_step(model, criterion, optimizer, aux_optimizer, x)
@@ -473,7 +507,7 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
         converged = False
         if iteration % VAL_EVERY == 0 or iteration >= MAX_ITERATIONS:
             watch.stop()  # waits for the GPU, so the interval's time is exact
-            clock, util = _gpu_stats()
+            clock, util = _gpu_stats(device)
             n = iteration - interval_it
             train_avg = (sums / max(n, 1)).tolist()
             v = _validate(model, lmbda, val)
@@ -515,7 +549,8 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
     return run_dir  # not reached: the loader ends at MAX_ITERATIONS, handled above
 
 
-def time_throughput(width: int, lmbda: float = 0.0067, minutes: float = 30) -> float:
+def time_throughput(width: int, lmbda: float = 0.0067, minutes: float = 30, gpu: int = 0,
+                    num_workers: int | None = None) -> float:
     """Measure training speed for the Week-4 timing.
 
     Trains like train() but without validation or checkpoints, ignores the first
@@ -527,17 +562,20 @@ def time_throughput(width: int, lmbda: float = 0.0067, minutes: float = 30) -> f
         width: 32, 64 or 128.
         lmbda: Rate-distortion weight. Speed barely depends on it; keep the default.
         minutes: Total measuring time, warm-up included.
+        gpu: Which GPU to time. To time two GPUs at once, use time_throughput_parallel().
+        num_workers: Data-loading processes; default default_workers().
 
     Returns:
         Training iterations per second (r_w).
 
     Raises:
         RuntimeError: The GPU is not common.TRAIN_GPU.
-        ValueError: minutes does not exceed the 2-minute warm-up.
+        ValueError: minutes does not exceed the 2-minute warm-up, or no GPU number `gpu`.
     """
     if minutes * 60 <= WARMUP_S:
         raise ValueError(f"minutes must exceed the {WARMUP_S / 60:g}-minute warm-up")
-    device = _train_device()
+    device = _train_device(gpu)
+    workers = default_workers() if num_workers is None else num_workers
     seed_everything(SEED)
     model, optimizer, aux_optimizer = _build(width, device)
     criterion = RateDistortionLoss(lmbda=lmbda)
@@ -550,7 +588,7 @@ def time_throughput(width: int, lmbda: float = 0.0067, minutes: float = 30) -> f
     sampling_s = 0.0  # time spent in _gpu_stats(), excluded from the measurement
     clocks: list[float] = []
     utils: list[float] = []
-    for batch in _make_loader(0):
+    for batch in _make_loader(0, workers):
         now = time.perf_counter()
         if start is None:
             start = now  # clock starts when the first batch arrives (workers are up)
@@ -565,7 +603,7 @@ def time_throughput(width: int, lmbda: float = 0.0067, minutes: float = 30) -> f
             # excluded time, as when train() pauses its stopwatch.
             torch.cuda.synchronize(device)
             t = time.perf_counter()
-            clock, util = _gpu_stats()
+            clock, util = _gpu_stats(device)
             sampling_s += time.perf_counter() - t
             clocks.append(clock)
             utils.append(util)
@@ -578,10 +616,118 @@ def time_throughput(width: int, lmbda: float = 0.0067, minutes: float = 30) -> f
     r_w = (iteration - warm_it) / (time.perf_counter() - warm_t - sampling_s)
     clock = float(np.nanmean(clocks)) if clocks else math.nan
     util = float(np.nanmean(utils)) if utils else math.nan
-    print(f"W{width} on {torch.cuda.get_device_name(device)}: {r_w:.3f} it/s over "
-          f"{iteration - warm_it} iterations | mean SM clock {clock:.0f} MHz, "
-          f"mean utilization {util:.0f}% ({len(clocks)} samples)")
+    print(f"W{width} on {device} ({torch.cuda.get_device_name(device)}), {workers} data "
+          f"workers: {r_w:.3f} it/s over {iteration - warm_it} iterations | mean SM clock "
+          f"{clock:.0f} MHz, mean utilization {util:.0f}% ({len(clocks)} samples)")
     return r_w
+
+
+# --- several GPUs at once --------------------------------------------------------------------
+def _run_parallel(arg_lists: Sequence[list[str]], gpus: Sequence[int]) -> list[list[str]]:
+    """Run `python train.py <args> --gpus <gpu>` once per GPU, all at the same time.
+
+    Each child gets default_workers(len(gpus)) data workers. Their output is printed as it
+    comes, each line prefixed with [gpuN]. Blocks until every child has finished; if this
+    process is interrupted, the children are stopped too.
+
+    Returns:
+        Each child's output lines, in the order of `gpus`.
+
+    Raises:
+        ValueError: arg_lists and gpus differ in length, or a GPU is listed twice.
+        RuntimeError: A child exited with an error (the others are still waited for).
+    """
+    if len(arg_lists) != len(gpus):
+        raise ValueError(f"{len(arg_lists)} jobs for {len(gpus)} GPUs; give one per GPU")
+    if len(set(gpus)) != len(gpus):
+        raise ValueError(f"each job needs its own GPU, got {list(gpus)}")
+    workers = default_workers(len(gpus))
+    script = str(Path(__file__).resolve())
+    procs: list[subprocess.Popen[str]] = []
+    outputs: list[list[str]] = [[] for _ in gpus]
+
+    def relay(k: int) -> None:
+        """Copy child k's output to ours, line by line, and keep it."""
+        stdout = procs[k].stdout
+        assert stdout is not None  # set by stdout=PIPE
+        for line in stdout:
+            outputs[k].append(line.rstrip("\n"))
+            print(f"[gpu{gpus[k]}] {line}", end="", flush=True)
+
+    try:
+        for args, gpu in zip(arg_lists, gpus):
+            # -u: unbuffered, so lines arrive as they are printed. The children inherit
+            # os.environ, including DATA_DIR and RUNS_DIR.
+            cmd = [sys.executable, "-u", script, *args, "--gpus", str(gpu),
+                   "--workers", str(workers)]
+            procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True))
+        threads = [threading.Thread(target=relay, args=(k,)) for k in range(len(procs))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        codes = [p.wait() for p in procs]
+    finally:
+        for p in procs:
+            if p.poll() is None:  # still running: we were interrupted
+                p.terminate()
+    failed = [gpu for gpu, code in zip(gpus, codes) if code != 0]
+    if failed:
+        raise RuntimeError(f"the job(s) on GPU(s) {failed} failed; see their output above")
+    return outputs
+
+
+def train_parallel(width: int, lmbdas: Sequence[float], gpus: Sequence[int] = (0, 1),
+                   B: int | None = None, T_hours: float | None = None,
+                   phase: Literal["first", "converge"] = "first", resume: bool = False,
+                   stop_after_hours: float | None = None) -> list[Path]:
+    """Train several runs of one width at once, one lambda per GPU, each in its own process.
+
+        train_parallel(64, [0.0018, 0.0035], B=216000, T_hours=12, stop_after_hours=11.5)
+
+    Pairing runs of the same width means both share the CPUs the same way, so every run of a
+    width trains under the same conditions. Time the width with time_throughput_parallel()
+    on the same GPUs, so B and T match those conditions. The other arguments are as in
+    train() and apply to every run.
+
+    Returns:
+        The run folders, in the order of lmbdas.
+
+    Raises:
+        ValueError: lmbdas and gpus differ in length, or a GPU is listed twice.
+        RuntimeError: A run failed (its error is in the printed output).
+    """
+    common_args = ["--width", str(width), "--phase", phase]
+    if B is not None:
+        common_args += ["--B", str(B)]
+    if T_hours is not None:
+        common_args += ["--T-hours", repr(T_hours)]  # repr: every digit of the float
+    if resume:
+        common_args.append("--resume")
+    if stop_after_hours is not None:
+        common_args += ["--stop-after-hours", repr(stop_after_hours)]
+    _run_parallel([common_args + ["--lmbda", repr(l)] for l in lmbdas], gpus)
+    return [RUNS_DIR / run_name(width, l) for l in lmbdas]
+
+
+def time_throughput_parallel(width: int, gpus: Sequence[int] = (0, 1), lmbda: float = 0.0067,
+                             minutes: float = 30) -> list[float]:
+    """time_throughput() on several GPUs at the same time, one process each.
+
+    Measures r_w under the conditions of train_parallel() on the same GPUs.
+
+    Returns:
+        r_w of each GPU, in the order of gpus. Use their mean as the width's r_w.
+
+    Raises:
+        ValueError: A GPU is listed twice.
+        RuntimeError: A timing run failed.
+    """
+    args = ["--width", str(width), "--lmbda", repr(lmbda), "--time-minutes", repr(minutes)]
+    outputs = _run_parallel([args for _ in gpus], gpus)
+    return [float(next(line for line in reversed(out) if line.startswith(TIMING_PREFIX))
+                  [len(TIMING_PREFIX):]) for out in outputs]
 
 
 def budget(H_hours: float, r_128: float) -> tuple[float, int]:
@@ -606,10 +752,17 @@ def budget(H_hours: float, r_128: float) -> tuple[float, int]:
 
 
 def main() -> None:
-    """Command line: timing mode with --time-minutes, otherwise train()."""
+    """Command line: timing mode with --time-minutes, otherwise training.
+
+    One GPU runs in this process. Several GPUs (--gpus 0 1) start one child process per GPU,
+    via train_parallel() or time_throughput_parallel(), which call this again with one GPU.
+    """
     p = argparse.ArgumentParser()
     p.add_argument("--width", type=int, required=True, choices=[32, 64, 128])  # common.WIDTHS
-    p.add_argument("--lmbda", type=float, required=True)
+    p.add_argument("--lmbda", type=float, nargs="+", required=True,  # nargs="+": one or more
+                   help="one per GPU when training; one when timing")
+    p.add_argument("--gpus", type=int, nargs="+", default=[0], help="e.g. 0 1 on GPU T4 x2")
+    p.add_argument("--workers", type=int, help="data workers per run (default: automatic)")
     p.add_argument("--B", type=int, help="iterations for the B checkpoint")
     p.add_argument("--T-hours", type=float, help="training hours for the T checkpoint")
     p.add_argument("--phase", choices=["first", "converge"], default="first")
@@ -618,10 +771,27 @@ def main() -> None:
     p.add_argument("--time-minutes", type=float, help="timing mode: measure it/s only")
     args = p.parse_args()  # dashes become underscores: --T-hours -> args.T_hours
     if args.time_minutes:  # timing mode replaces training
-        print(f"{time_throughput(args.width, args.lmbda, args.time_minutes):.3f} it/s")
+        if len(args.lmbda) != 1:
+            p.error("timing takes one --lmbda")
+        if len(args.gpus) == 1:
+            r = time_throughput(args.width, args.lmbda[0], args.time_minutes, args.gpus[0],
+                                args.workers)
+            print(f"{TIMING_PREFIX}{r!r}")  # read back by time_throughput_parallel()
+        else:
+            rs = time_throughput_parallel(args.width, args.gpus, args.lmbda[0],
+                                          args.time_minutes)
+            print(f"W{args.width}: {', '.join(f'{r:.3f}' for r in rs)} it/s; "
+                  f"mean r_w = {sum(rs) / len(rs):.3f} it/s")
+    elif len(args.gpus) == 1:
+        if len(args.lmbda) != 1:
+            p.error("one GPU trains one --lmbda; give --gpus 0 1 for two")
+        train(args.width, args.lmbda[0], args.B, args.T_hours, args.phase, args.resume,
+              args.stop_after_hours, args.gpus[0], args.workers)
     else:
-        train(args.width, args.lmbda, args.B, args.T_hours, args.phase, args.resume,
-              args.stop_after_hours)
+        if len(args.lmbda) != len(args.gpus):
+            p.error(f"give one --lmbda per GPU: {len(args.lmbda)} for {len(args.gpus)} GPUs")
+        train_parallel(args.width, args.lmbda, args.gpus, args.B, args.T_hours, args.phase,
+                       args.resume, args.stop_after_hours)
 
 
 if __name__ == "__main__":

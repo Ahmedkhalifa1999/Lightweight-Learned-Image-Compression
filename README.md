@@ -22,8 +22,10 @@ Each file's docstring has its spec. Every script also works as an import:
 | Function | File |
 |---|---|
 | `prepare_train(src)`, `prepare_val(src)` | `prepare_data.py` |
-| `train(width, lmbda, B, T_hours, phase, resume, stop_after_hours)` | `train.py` |
-| `time_throughput(width, lmbda, minutes)` → it/s | `train.py` |
+| `train(width, lmbda, B, T_hours, phase, resume, stop_after_hours, gpu)` | `train.py` |
+| `train_parallel(width, lmbdas, gpus, B, T_hours, ...)`: one λ per GPU | `train.py` |
+| `time_throughput(width, lmbda, minutes, gpu)` → it/s | `train.py` |
+| `time_throughput_parallel(width, gpus, lmbda, minutes)` → it/s per GPU | `train.py` |
 | `budget(H_hours, r_128)` → (T_hours, B) | `train.py` |
 | `evaluate(models, dataset)` → rows | `evaluate.py` |
 | `bd_rate(...)`, `bd_tables(dataset)` → rows | `bdrate.py` |
@@ -73,13 +75,33 @@ train(64, 0.0035, B=216000, T_hours=12, resume=True, stop_after_hours=11.5)  # r
 ```
 
 Set the environment variables before the import, because `common.py` reads them on import.
+
+**Two GPUs ("GPU T4 x2").** Train two λ values of the same width at once, one per GPU:
+
+```bash
+!cd repo && DATA_DIR=... RUNS_DIR=... python train.py --width 64 --lmbda 0.0018 0.0035 \
+   --gpus 0 1 --B <B> --T-hours <T> --resume --stop-after-hours 11.5
+```
+
+```python
+from train import train_parallel
+train_parallel(64, [0.0018, 0.0035], gpus=(0, 1), B=216000, T_hours=12, resume=True,
+               stop_after_hours=11.5)
+```
+
+Each run is a separate process, with half the CPU's data workers, and its output lines are
+prefixed `[gpu0]` / `[gpu1]`. Always pair runs of the same width, and time with the same GPUs
+(`--time-minutes 30 --gpus 0 1`), so r_w, B and T are measured under the conditions the runs
+train in. Use either one GPU or two for the whole study, not a mix.
+
 Run it with "Save & Run All" so `/kaggle/working`
 is kept as the output. Copy the `B` and `T` checkpoints back to `runs/` for evaluation.
 
 ## Order
 
 1. `python prepare_data.py ...`
-2. Timing: `python train.py --width W --lmbda 0.0067 --time-minutes 30` for W = 32, 64 and 128.
-   Then T = H/56 and B = r_128 · T.
-3. 12 runs in the order W64, W32, W128, one at a time.
+2. Timing: `python train.py --width W --lmbda 0.0067 --time-minutes 30 [--gpus 0 1]` for
+   W = 32, 64 and 128. Then T = H/56 and B = r_128 · T.
+3. 12 runs in the order W64, W32, W128: one at a time on one GPU, or two λ of the same width
+   at a time on two.
 4. `evaluate.py`, then `bdrate.py`, then `plots.py`.
