@@ -102,9 +102,13 @@ size of `B.pth.tar` / `T.pth.tar`. `load_model()` reads either and gives the sam
 ## Order
 
 1. `python prepare_data.py ...`
-2. Timing: `python train.py --width W --lmbda 0.0067 --time-minutes 30 [--gpus 0 1]` for
-   W = 32, 64 and 128. Then `budget(30, r_128, gpus)`: T = (H − overhead) / slots and
-   B = r_128 · T, with H = the 30 h M2 quota and 12 slots on one GPU or 6 on two.
-3. 12 runs in the order W64, W32, W128: one at a time on one GPU, or two λ of the same width
-   at a time on two.
+2. Training: [`notebooks/train.ipynb`](notebooks/train.ipynb) on Kaggle, one committed session
+   after another, each continuing from the previous version's output. It copies the training
+   data to local disk first (`/kaggle/input` is read lazily and starves the GPU otherwise),
+   then works through the 12 runs: W128, W64, W32, one λ per GPU at a time.
+   - T = (H − overhead) / slots, fixed before the first session (H = the M2 quota; 12 slots on
+     one GPU, 6 on two).
+   - B = r_128 · T is measured, not estimated: W128 trains first without B, so its iteration
+     count at T is its own B, and `b_from_w128()` gives B for W64 and W32 as the mean over the
+     four W128 runs. No separate timing run; each run's it/s is in its `log.csv`.
 4. `evaluate.py`, then `bdrate.py`, then `plots.py`.

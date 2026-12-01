@@ -23,7 +23,9 @@ LR schedule (M1): halve the LR when val loss hasn't improved by >= 0.1% for 5 va
 Converged: this happens again after the 3rd halving. Cap: 1e6 iterations.
 
 Checkpoints (keys in common.py):
-  B    when iteration == --B
+  B    when iteration == --B. Without --B (W128), B is saved together with T: B is defined
+       as the iterations W128 completes in T, so W128 trains first and b_from_w128() reads
+       B for the other widths from its T checkpoints. No separate timing run is needed.
   T    when elapsed_s >= --T-hours (elapsed_s excludes validation and checkpoint writing)
   end  converged or cap (--phase converge, M3)
   If training converges before B or T, the final state is also saved as that checkpoint.
@@ -387,7 +389,10 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
     Args:
         width: 32, 64 or 128 (see common.WIDTHS for N and M).
         lmbda: Rate-distortion weight, one of common.LAMBDAS.
-        B: Iteration of the equal-iteration checkpoint. Required for phase="first".
+        B: Iteration of the equal-iteration checkpoint. None: this run's B is its T, so the
+            T checkpoint is also saved as B. That is how W128 runs: B is defined as the
+            iterations W128 completes in T, so W128's own T checkpoints give B for the other
+            widths (see b_from_w128()).
         T_hours: Training time of the equal-time checkpoint, excluding validation and
             checkpoint writing. Required for phase="first".
         phase: "first" for the M2 first pass, "converge" to train on toward convergence (M3).
@@ -402,14 +407,20 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
 
     Raises:
         RuntimeError: The GPU is not common.TRAIN_GPU.
-        ValueError: width is not 32, 64 or 128; phase="first" without B and T_hours;
-            no GPU number `gpu`; or latest.pth.tar belongs to a different width or lambda.
+        ValueError: width is not 32, 64 or 128; phase="first" without T_hours, or without B
+            for a width other than 128; no GPU number `gpu`; or latest.pth.tar belongs to a
+            different width or lambda.
         FileNotFoundError: resume=True but there is no latest.pth.tar.
         FileExistsError: resume=False but the run already has a latest.pth.tar.
     """
     wall_start = time.perf_counter()
-    if phase == "first" and (B is None or T_hours is None):
-        raise ValueError('phase="first" needs both B and T_hours')
+    if phase == "first" and T_hours is None:
+        raise ValueError('phase="first" needs T_hours')
+    if phase == "first" and B is None and width != max(WIDTHS):
+        # Only the widest model defines B; a narrower one without B would save B at its own
+        # T, which is a different iteration count, so the equal-iteration reading would be lost.
+        raise ValueError(f"W{width} needs B; only W{max(WIDTHS)} may leave it out "
+                         f"(use b_from_w128() once the W{max(WIDTHS)} runs have T)")
     if width not in WIDTHS:
         raise ValueError(f"width must be one of {sorted(WIDTHS)}, got {width}")
     device = _train_device(gpu)
@@ -485,7 +496,9 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
 
     def save_final() -> None:
         """Converged or capped: write end, plus B and T if they are still missing."""
-        for reading, wanted in (("B", B is not None), ("T", T_hours is not None)):
+        # With B=None, B mirrors T, so it is wanted whenever T is.
+        for reading, wanted in (("B", B is not None or T_hours is not None),
+                                ("T", T_hours is not None)):
             if wanted and reading not in saved:
                 save(reading)  # type: ignore[arg-type]
         save("end")
@@ -512,6 +525,8 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
         if "T" not in saved and watch.elapsed() >= T_s:
             watch.stop()
             save("T")
+            if B is None:
+                save("B")  # this run's B is its T (W128)
 
         # Validation, LR schedule, log row and latest, every VAL_EVERY iterations.
         converged = False
@@ -738,6 +753,34 @@ def time_throughput_parallel(width: int, gpus: Sequence[int] = (0, 1), lmbda: fl
     outputs = _run_parallel([args for _ in gpus], gpus)
     return [float(next(line for line in reversed(out) if line.startswith(TIMING_PREFIX))
                   [len(TIMING_PREFIX):]) for out in outputs]
+
+
+def b_from_w128(runs_dir: Path | None = None, lmbdas: Sequence[float] = LAMBDAS) -> int:
+    """B for W32 and W64: the mean iteration at which the W128 runs reached T.
+
+    B is defined as the iterations W128 completes in T hours (B = r_128 * T). Training W128
+    first without B measures exactly that, under the real training conditions, so no separate
+    timing run is needed. The mean over the lambdas evens out their small speed differences.
+
+    Args:
+        runs_dir: Folder holding the runs; default common.RUNS_DIR.
+        lmbdas: The W128 runs to average over; default all four.
+
+    Returns:
+        B, in iterations.
+
+    Raises:
+        FileNotFoundError: A W128 run has no T checkpoint yet.
+    """
+    runs_dir = RUNS_DIR if runs_dir is None else Path(runs_dir)
+    iterations: list[int] = []
+    for lmbda in lmbdas:
+        path = runs_dir / run_name(max(WIDTHS), lmbda) / "T_weights.pth.tar"
+        if not path.exists():
+            raise FileNotFoundError(f"{path} does not exist; train every W{max(WIDTHS)} run "
+                                    f"to T before the narrower widths")
+        iterations.append(torch.load(path, map_location="cpu", weights_only=True)["iteration"])
+    return round(sum(iterations) / len(iterations))
 
 
 def budget(H_hours: float, r_128: float, gpus: int = 1, overhead_hours: float = 3.0,
