@@ -112,3 +112,13 @@ size of `B.pth.tar` / `T.pth.tar`. `load_model()` reads either and gives the sam
      count at T is its own B, and `b_from_w128()` gives B for W64 and W32 as the mean over the
      four W128 runs. No separate timing run; each run's it/s is in its `log.csv`.
 4. `evaluate.py`, then `bdrate.py`, then `plots.py`.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+`tests/test_evaluate.py` checks `evaluate.py` on small synthetic images (no Kodak or downloads):
+the JPEG sweep and CSV format, the learned bitstream (header + y + z) decoding to the right
+image, padding, metrics and error cases.
