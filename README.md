@@ -16,6 +16,7 @@ CompressAI's pretrained `bmshj2018-hyperprior` models.
 | `evaluate.py` | Moatsm | JPEG and learned codecs → per-image CSVs |
 | `bdrate.py` | Moatsm | BD-rate tables |
 | `plots.py` | Moatsm | RD curves |
+| `report_results.py` | Ahmed | Training summary, complexity, CPU timing, reference checks, qualitative crops, training curves |
 
 Each file's docstring has its spec. Every script also works as an import:
 
