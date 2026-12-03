@@ -13,7 +13,72 @@ Tables, for PSNR and MS-SSIM dB: every curve vs jpeg; w32_X and w64_X vs w128_X 
 from __future__ import annotations
 
 import argparse
+import csv
+import math
+from collections import defaultdict
+from pathlib import Path
 from typing import Literal, Sequence, TypedDict
+
+import numpy as np
+
+import common
+
+METRICS: tuple[str, ...] = ("psnr", "msssim_db")
+
+
+class Point(TypedDict):
+    """One RD point: bpp and quality averaged over the images of one model_id."""
+
+    model_id: str
+    bpp: float
+    psnr: float
+    msssim_db: float
+
+
+def _curve_name(row: dict[str, str]) -> str:
+    """Curve a CSV row belongs to: "jpeg", "bmshj2018" or "w<width>_<reading>"."""
+    family = row["family"]
+    if family == "jpeg":
+        return "jpeg"
+    if family == "pretrained":
+        return "bmshj2018"
+    if family == "ours":
+        return f"w{int(row['width'])}_{row['reading']}"
+    raise ValueError(f"unknown family {family!r} for model_id {row['model_id']!r}")
+
+
+def load_curves(dataset: str = "kodak") -> dict[str, list[Point]]:
+    """Read results/<dataset>/*.csv and return the RD curves, also used by plots.py.
+
+    bpp, PSNR and MS-SSIM dB are averaged over images per model_id; the model_ids are then
+    grouped into curves ("jpeg", "bmshj2018", "w64_B", ...), each sorted by bpp.
+
+    Raises:
+        FileNotFoundError: results/<dataset>/ has no CSVs.
+    """
+    folder = Path(common.RESULTS_DIR) / dataset
+    files = sorted(folder.glob("*.csv")) if folder.is_dir() else []
+    if not files:
+        raise FileNotFoundError(f"no CSVs in {folder}")
+    values: dict[str, dict[str, list[float]]] = {}
+    curve_of: dict[str, str] = {}
+    for f in files:
+        with open(f, newline="") as fp:
+            for row in csv.DictReader(fp):
+                mid = row["model_id"]
+                curve_of.setdefault(mid, _curve_name(row))
+                acc = values.setdefault(mid, defaultdict(list))
+                for key in ("bpp", *METRICS):
+                    acc[key].append(float(row[key]))
+    curves: dict[str, list[Point]] = defaultdict(list)
+    for mid, acc in values.items():
+        curves[curve_of[mid]].append({"model_id": mid,
+                                      "bpp": float(np.mean(acc["bpp"])),
+                                      "psnr": float(np.mean(acc["psnr"])),
+                                      "msssim_db": float(np.mean(acc["msssim_db"]))})
+    for pts in curves.values():
+        pts.sort(key=lambda p: p["bpp"])
+    return dict(sorted(curves.items()))
 
 
 class BDRow(TypedDict):
@@ -48,7 +113,26 @@ def bd_rate(rate_anchor: Sequence[float], dist_anchor: Sequence[float],
         ValueError: A curve has fewer than 4 points, the lengths of a curve's rates and
             distortions differ, or the two distortion ranges do not overlap.
     """
-    raise NotImplementedError("Moatsm")
+    ra, da = np.asarray(rate_anchor, float), np.asarray(dist_anchor, float)
+    rt, dt = np.asarray(rate_test, float), np.asarray(dist_test, float)
+    for name, r, d in (("anchor", ra, da), ("test", rt, dt)):
+        if len(r) != len(d):
+            raise ValueError(f"{name}: {len(r)} rates but {len(d)} distortions")
+        if len(r) < 4:
+            raise ValueError(f"{name}: need at least 4 points for a cubic fit, got {len(r)}")
+        if not (np.all(np.isfinite(r)) and np.all(np.isfinite(d)) and np.all(r > 0)):
+            raise ValueError(f"{name}: rates must be positive and all values finite")
+    lo = max(da.min(), dt.min())
+    hi = min(da.max(), dt.max())
+    if not hi > lo:
+        raise ValueError(f"distortion ranges do not overlap: anchor [{da.min()}, {da.max()}], "
+                         f"test [{dt.min()}, {dt.max()}]")
+    pa = np.polyint(np.polyfit(da, np.log(ra), 3))
+    pt = np.polyint(np.polyfit(dt, np.log(rt), 3))
+    int_a = np.polyval(pa, hi) - np.polyval(pa, lo)
+    int_t = np.polyval(pt, hi) - np.polyval(pt, lo)
+    avg_diff = (int_t - int_a) / (hi - lo)
+    return float((math.exp(avg_diff) - 1) * 100)
 
 
 def bd_tables(dataset: str = "kodak") -> list[BDRow]:
@@ -68,7 +152,24 @@ def bd_tables(dataset: str = "kodak") -> list[BDRow]:
     Raises:
         FileNotFoundError: results/<dataset>/ has no CSVs.
     """
-    raise NotImplementedError("Moatsm")
+    curves = load_curves(dataset)
+    pairs: list[tuple[str, str]] = []
+    if "jpeg" in curves:
+        pairs += [("jpeg", name) for name in curves if name != "jpeg"]
+    for name in curves:
+        width, _, reading = name.partition("_")
+        anchor = f"w128_{reading}"
+        if width in ("w32", "w64") and anchor in curves:
+            pairs.append((anchor, name))
+    rows: list[BDRow] = []
+    for metric in METRICS:
+        for anchor, test in pairs:
+            a, t = curves[anchor], curves[test]
+            value = bd_rate([p["bpp"] for p in a], [p[metric] for p in a],
+                            [p["bpp"] for p in t], [p[metric] for p in t])
+            rows.append({"anchor": anchor, "test": test, "metric": metric,  # type: ignore[typeddict-item]
+                         "bd_rate": value})
+    return rows
 
 
 def main() -> None:
@@ -77,7 +178,8 @@ def main() -> None:
     p.add_argument("--dataset", default="kodak")
     args = p.parse_args()
     for row in bd_tables(args.dataset):
-        print(row)
+        print(f"{row['metric']:<10} {row['test']:<10} vs {row['anchor']:<10} "
+              f"{row['bd_rate']:+8.2f} %")
 
 
 if __name__ == "__main__":
