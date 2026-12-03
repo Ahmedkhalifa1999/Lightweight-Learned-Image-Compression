@@ -2,7 +2,7 @@
 
     python evaluate.py --dataset kodak --models jpeg
     python evaluate.py --dataset kodak --models bmshj2018-q1 bmshj2018-q2 bmshj2018-q3 bmshj2018-q4
-    python evaluate.py --dataset kodak --models runs/w64_l0.0035/B.pth.tar
+    python evaluate.py --dataset kodak --models runs/w64_l0.0035/B_weights.pth.tar
 
 Writes results/<dataset>/<model_id>.csv with common.CSV_COLUMNS, one row per image.
 Images: DATA_DIR/kodak/kodim01.png ... kodim24.png.
@@ -188,7 +188,7 @@ def _evaluate_learned(spec: str, images: list[tuple[str, Uint8Image]], out_dir: 
 def evaluate(models: Sequence[str | Path], dataset: str = "kodak") -> list[ResultRow]:
     """Compress and decompress every image of a test set with each model, and record the results.
 
-        rows = evaluate(["jpeg", "bmshj2018-q1", "runs/w64_l0.0035/B.pth.tar"])
+        rows = evaluate(["jpeg", "bmshj2018-q1", "runs/w64_l0.0035/B_weights.pth.tar"])
 
     Each image goes through encode -> bytes -> decode, so bpp comes from the real bitstream.
     For each model_id, all its rows are written to results/<dataset>/<model_id>.csv,
