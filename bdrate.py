@@ -7,6 +7,9 @@ Average bpp and each metric over images per model_id, then group into curves (4 
 
 BD-rate (VCEG-M33): cubic fit of log(rate) vs distortion, over the overlapping range.
 Tables, for PSNR and MS-SSIM dB: every curve vs jpeg; w32_X and w64_X vs w128_X (same reading).
+Each BD-rate averages over its own quality range (where the two curves overlap), printed next
+to it: BD-rates over different ranges are not directly comparable (e.g. W32 reaches lower
+quality than W128, so "w32_T vs jpeg" covers only the low-quality end).
 """
 # Type hints are stored as text and not evaluated at runtime, so hints such as `int | None`
 # work on any Python 3 version.
@@ -88,6 +91,22 @@ class BDRow(TypedDict):
     test: str      # curve being measured, e.g. "w64_B"
     metric: Literal["psnr", "msssim_db"]
     bd_rate: float  # percent; negative = test needs fewer bits than anchor
+    range_lo: float  # quality range (dB, in metric) the BD-rate is averaged over
+    range_hi: float
+
+
+def overlap(dist_anchor: Sequence[float], dist_test: Sequence[float]) -> tuple[float, float]:
+    """Quality range (lo, hi) shared by two curves, over which bd_rate() averages.
+
+    Raises:
+        ValueError: The two ranges do not overlap.
+    """
+    lo = max(min(dist_anchor), min(dist_test))
+    hi = min(max(dist_anchor), max(dist_test))
+    if not hi > lo:
+        raise ValueError(f"distortion ranges do not overlap: anchor [{min(dist_anchor)}, "
+                         f"{max(dist_anchor)}], test [{min(dist_test)}, {max(dist_test)}]")
+    return float(lo), float(hi)
 
 
 def bd_rate(rate_anchor: Sequence[float], dist_anchor: Sequence[float],
@@ -122,11 +141,7 @@ def bd_rate(rate_anchor: Sequence[float], dist_anchor: Sequence[float],
             raise ValueError(f"{name}: need at least 4 points for a cubic fit, got {len(r)}")
         if not (np.all(np.isfinite(r)) and np.all(np.isfinite(d)) and np.all(r > 0)):
             raise ValueError(f"{name}: rates must be positive and all values finite")
-    lo = max(da.min(), dt.min())
-    hi = min(da.max(), dt.max())
-    if not hi > lo:
-        raise ValueError(f"distortion ranges do not overlap: anchor [{da.min()}, {da.max()}], "
-                         f"test [{dt.min()}, {dt.max()}]")
+    lo, hi = overlap(da, dt)
     pa = np.polyint(np.polyfit(da, np.log(ra), 3))
     pt = np.polyint(np.polyfit(dt, np.log(rt), 3))
     int_a = np.polyval(pa, hi) - np.polyval(pa, lo)
@@ -147,7 +162,7 @@ def bd_tables(dataset: str = "kodak") -> list[BDRow]:
         dataset: Name of the results folder, e.g. "kodak".
 
     Returns:
-        One BDRow per (anchor, test, metric).
+        One BDRow per (anchor, test, metric), with the quality range it covers.
 
     Raises:
         FileNotFoundError: results/<dataset>/ has no CSVs.
@@ -165,10 +180,11 @@ def bd_tables(dataset: str = "kodak") -> list[BDRow]:
     for metric in METRICS:
         for anchor, test in pairs:
             a, t = curves[anchor], curves[test]
-            value = bd_rate([p["bpp"] for p in a], [p[metric] for p in a],
-                            [p["bpp"] for p in t], [p[metric] for p in t])
+            da, dt = [p[metric] for p in a], [p[metric] for p in t]
+            value = bd_rate([p["bpp"] for p in a], da, [p["bpp"] for p in t], dt)
+            lo, hi = overlap(da, dt)
             rows.append({"anchor": anchor, "test": test, "metric": metric,  # type: ignore[typeddict-item]
-                         "bd_rate": value})
+                         "bd_rate": value, "range_lo": lo, "range_hi": hi})
     return rows
 
 
@@ -179,7 +195,7 @@ def main() -> None:
     args = p.parse_args()
     for row in bd_tables(args.dataset):
         print(f"{row['metric']:<10} {row['test']:<10} vs {row['anchor']:<10} "
-              f"{row['bd_rate']:+8.2f} %")
+              f"{row['bd_rate']:+8.2f} %   over {row['range_lo']:.2f}-{row['range_hi']:.2f} dB")
 
 
 if __name__ == "__main__":
