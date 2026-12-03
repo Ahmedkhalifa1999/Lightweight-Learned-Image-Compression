@@ -30,6 +30,9 @@ CURVES: tuple[tuple[str, str, dict], ...] = (
     ("w64_{r}", "W64", {"color": "tab:orange", "marker": "^"}),
     ("w128_{r}", "W128", {"color": "tab:green", "marker": "D"}),
 )
+# The x axis ends this factor beyond the highest bpp of the learned curves. JPEG's sweep runs
+# to several bpp (quality 95); plotted in full, it squeezes the learned curves into a corner.
+X_MARGIN = 1.25
 
 
 def plot_rd(dataset: str = "kodak", out_dir: str | Path | None = None) -> list[Path]:
@@ -39,7 +42,8 @@ def plot_rd(dataset: str = "kodak", out_dir: str | Path | None = None) -> list[P
     figure per metric (PSNR, MS-SSIM dB) and reading (B, T), with the curves jpeg,
     bmshj2018, w32, w64 and w128 and bpp on the x axis. Existing files are overwritten.
     Curves without results are left out of a figure; a figure with none of w32, w64 or
-    w128 for its reading is not written.
+    w128 for its reading is not written. The axes cover the learned curves (ours and
+    bmshj2018) with a margin; JPEG points beyond that are cut off.
 
     Args:
         dataset: Name of the results folder, e.g. "kodak".
@@ -60,14 +64,19 @@ def plot_rd(dataset: str = "kodak", out_dir: str | Path | None = None) -> list[P
             continue
         for metric, ylabel in METRIC_LABELS.items():
             fig, ax = plt.subplots(figsize=(5, 4))
-            for name, label, style in CURVES:
-                pts = curves.get(name.format(r=reading))
-                if not pts:
-                    continue
+            shown = [(name, label, style, curves[name.format(r=reading)])
+                     for name, label, style in CURVES if curves.get(name.format(r=reading))]
+            x_max = X_MARGIN * max(p["bpp"] for name, _, _, pts in shown if name != "jpeg"
+                                   for p in pts)
+            ys = [p[metric] for _, _, _, pts in shown for p in pts if p["bpp"] <= x_max]
+            y_pad = 0.05 * (max(ys) - min(ys))
+            for name, label, style, pts in shown:
                 if "{r}" in name:
                     label = f"{label} ({reading})"
                 ax.plot([p["bpp"] for p in pts], [p[metric] for p in pts], label=label,
                         markersize=4, linewidth=1.2, **style)
+            ax.set_xlim(0, x_max)
+            ax.set_ylim(min(ys) - y_pad, max(ys) + y_pad)
             ax.set_xlabel("bpp")
             ax.set_ylabel(ylabel)
             ax.set_title(f"{dataset}, reading {reading}")
