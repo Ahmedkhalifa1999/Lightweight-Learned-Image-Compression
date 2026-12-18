@@ -5,16 +5,18 @@
 Reads <results-dir>/runs/<run>/ (log.csv and the *_weights.pth.tar files) and the per-image
 CSVs in <results-dir>/kodak/ (from evaluate.py), and writes into <results-dir>/:
 
-    training_summary.csv   per run: iterations and training hours at B and T, r_w, LR halvings,
-                           convergence, validation numbers at T, GPU clock (one row per run)
+    training_summary.csv   per run of every variant: iterations and training hours at B and T,
+                           r_w and its drift within the variant, LR halvings, convergence,
+                           validation numbers at T, GPU clock (one row per run)
     rd_points_kodak.csv    each model's Kodak averages (bpp, PSNR, MS-SSIM dB)
     bdrate_kodak.csv       bdrate.bd_tables() with the quality range of each BD-rate
-    complexity.csv         per width: parameters, encoder/decoder kMAC/pixel (Kodak size)
+    complexity.csv         per variant: parameters, encoder/decoder kMAC/pixel (Kodak size)
     decode_time.csv        per model: CPU decode time per Kodak image, entropy-estimated vs
                            real bpp
     reference_check.csv    our JPEG and pretrained curves against CompressAI's published
                            results, and BD-rates against the Balle and ELIC papers
-    figures/training_curves.pdf, figures/kodak_psnr_T_context.pdf, figures/qualitative_*.png
+    figures/training_curves.pdf (width sweep), figures/training_curves_ablation.pdf,
+    figures/kodak_psnr_T_context.pdf, figures/qualitative_*.png
 
 Sections can be run alone with --only (e.g. --only complexity decode).
 
@@ -40,17 +42,24 @@ from pathlib import Path
 import numpy as np
 import torch
 from compressai.layers import GDN
-from compressai.models import ScaleHyperprior
 from PIL import Image
 
 import common
-from common import LAMBDAS, WIDTHS, run_name
+from common import LAMBDAS, VARIANTS, WIDTHS, build_model, run_name
 from train import LR
 
 SECTIONS = ("training", "rd", "complexity", "decode", "reference", "qualitative", "curves")
 WARMUP_IMAGES = 6
 KODAK_HW = (512, 768)
-COLORS = {32: "tab:blue", 64: "tab:orange", 128: "tab:green"}
+# One color per variant, the same in every figure. W32, W64 and W128 keep plots.py's colors.
+COLORS = {"w32": "tab:blue", "w64": "tab:orange", "w96": "tab:pink", "w128": "tab:green",
+          "w64m48": "tab:red", "w64m192": "tab:purple", "t64": "tab:cyan"}
+LABELS = {"w32": "W32", "w64": "W64", "w96": "W96", "w128": "W128",
+          "w64m48": "W64-M48", "w64m192": "W64-M192", "t64": "T64"}
+# Training-curve figures: (file stem, title, variants). W64 is in both, as the ablation's base.
+TRAINING_FIGURES = (("training_curves", "Width sweep", ("w32", "w64", "w96", "w128")),
+                    ("training_curves_ablation", "Ablation around W64",
+                     ("w64", "w64m48", "w64m192", "t64")))
 
 
 def _write(path: Path, rows: list[dict]) -> None:
@@ -75,11 +84,16 @@ def _read_log(path: Path) -> list[dict]:
 
 # --- training summary --------------------------------------------------------------------
 def training_summary(res: Path) -> list[dict]:
-    """One row per run: B and T readings, throughput, LR schedule, convergence."""
+    """One row per run of every variant: B and T readings, throughput, LR schedule,
+    convergence. Runs without B and T weights yet are listed as missing and left out."""
     rows = []
-    for width in WIDTHS:
+    missing = []
+    for variant in VARIANTS:
         for lmbda in LAMBDAS:
-            d = res / "runs" / run_name(width, lmbda)
+            d = res / "runs" / run_name(variant, lmbda)
+            if not all((d / f).exists() for f in ("log.csv", "B_weights.pth.tar", "T_weights.pth.tar")):
+                missing.append(d.name)
+                continue
             log = _read_log(d / "log.csv")
             b, t = _meta(d / "B_weights.pth.tar"), _meta(d / "T_weights.pth.tar")
             end = _meta(d / "end_weights.pth.tar") if (d / "end_weights.pth.tar").exists() else None
@@ -91,7 +105,7 @@ def training_summary(res: Path) -> list[dict]:
                 return round(math.log2(LR / done[-1])) if done else 0
             last = upto_t[-1]  # validation row at (or just before) T
             rows.append({
-                "run": run_name(width, lmbda), "width": width, "lmbda": lmbda,
+                "run": d.name, "variant": variant, "lmbda": lmbda,
                 "B_iterations": b["iteration"], "B_hours": round(b["elapsed_s"] / 3600, 3),
                 "T_iterations": t["iteration"], "T_hours": round(t["elapsed_s"] / 3600, 3),
                 "it_per_s": round(t["iteration"] / t["elapsed_s"], 2),  # r_w, training time only
@@ -110,22 +124,29 @@ def training_summary(res: Path) -> list[dict]:
                 "gpu_name": t["gpu_name"],
                 "validation_overhead_pct": round(100 * (last["wall_s"] / last["elapsed_s"] - 1), 2),
             })
-    # Throughput drift against the other runs of the same width (M1: flag > 10%).
-    for width in WIDTHS:
-        group = [r for r in rows if r["width"] == width]
-        mean = np.mean([r["it_per_s"] for r in group])
+    # Throughput drift against the other runs of the same variant (M1: flag > 10%).
+    if not rows:
+        raise FileNotFoundError(f"no run in {res / 'runs'} has its log.csv, B and T weights")
+    groups = {v: [r for r in rows if r["variant"] == v] for v in VARIANTS}
+    for group in groups.values():
+        mean = np.mean([r["it_per_s"] for r in group]) if group else math.nan
         for r in group:
             r["it_per_s_drift_pct"] = round(100 * (r["it_per_s"] / mean - 1), 2)
     _write(res / "training_summary.csv", rows)
     total_h = sum(r["T_hours"] for r in rows)
-    print(f"  B = mean of the W128 iterations at T = "
-          f"{np.mean([r['T_iterations'] for r in rows if r['width'] == 128]):.0f}; "
-          f"summed training time of the 12 runs: {total_h:.2f} GPU-h")
-    for width in WIDTHS:
-        g = [r for r in rows if r["width"] == width]
-        print(f"  W{width}: r_w = {np.mean([r['it_per_s'] for r in g]):.2f} it/s, "
+    if groups["w128"]:
+        print(f"  B = mean of the W128 iterations at T = "
+              f"{np.mean([r['T_iterations'] for r in groups['w128']]):.0f}")
+    print(f"  summed training time of the {len(rows)} runs: {total_h:.2f} GPU-h")
+    for variant, g in groups.items():
+        if not g:
+            continue
+        drift = max(abs(r["it_per_s_drift_pct"]) for r in g)
+        print(f"  {variant:<8} r_w = {np.mean([r['it_per_s'] for r in g]):.2f} it/s, "
               f"time to B = {np.mean([r['B_hours'] for r in g]):.2f} h, "
-              f"max drift {max(abs(r['it_per_s_drift_pct']) for r in g):.1f}%")
+              f"max drift {drift:.1f}%{'  (> 10%: check this variant)' if drift > 10 else ''}")
+    if missing:
+        print(f"  missing (no log.csv, B or T weights): {', '.join(missing)}")
     return rows
 
 
@@ -139,8 +160,9 @@ def rd_tables(res: Path) -> None:
 
 
 # --- complexity --------------------------------------------------------------------------
-def _macs(module: torch.nn.Module, x: torch.Tensor) -> int:
-    """MACs of one forward pass of module on x (see the module docstring for the rules)."""
+def _macs(module: torch.nn.Module, x: torch.Tensor, gdn: bool = True) -> int:
+    """MACs of one forward pass of module on x (see the module docstring for the rules).
+    gdn=False counts the convolutions only."""
     total = 0
 
     def conv(m, inp, out):
@@ -151,7 +173,7 @@ def _macs(module: torch.nn.Module, x: torch.Tensor) -> int:
         elif isinstance(m, torch.nn.Conv2d):
             h, w = out.shape[-2:]
             total += h * w * m.in_channels * m.out_channels * m.kernel_size[0] * m.kernel_size[1] // m.groups
-        elif isinstance(m, GDN):
+        elif isinstance(m, GDN) and gdn:
             c, h, w = inp[0].shape[-3:]
             total += h * w * c * c
 
@@ -165,10 +187,11 @@ def _macs(module: torch.nn.Module, x: torch.Tensor) -> int:
 
 
 def complexity(res: Path) -> list[dict]:
+    """One row per variant: parameters and kMAC/pixel, each model built with build_model()."""
     h, w = KODAK_HW
     rows = []
-    for width, (n, m) in WIDTHS.items():
-        model = ScaleHyperprior(n, m).eval()
+    for variant, (n, m, _) in VARIANTS.items():
+        model = build_model(variant).eval()
         x = torch.zeros(1, 3, h, w)
         y = model.g_a(x)
         z = model.h_a(torch.abs(y))
@@ -176,7 +199,7 @@ def complexity(res: Path) -> list[dict]:
         macs = {"g_a": _macs(model.g_a, x), "h_a": _macs(model.h_a, torch.abs(y)),
                 "h_s": _macs(model.h_s, z), "g_s": _macs(model.g_s, y)}
         rows.append({
-            "width": width, "N": n, "M": m,
+            "variant": variant, "N": n, "M": m,
             "params_total": count(model),
             "params_encoder": count(model.g_a) + count(model.h_a),
             "params_decoder": count(model.g_s) + count(model.h_s),
@@ -207,7 +230,7 @@ def decode_time(res: Path, thread_counts: tuple[int, ...] = TIMING_THREADS) -> l
     """
     import evaluate as ev
     images = ev._load_images("kodak")
-    specs = [str(res / "runs" / run_name(w, l) / "T_weights.pth.tar") for w in WIDTHS for l in LAMBDAS]
+    specs = [str(res / "runs" / run_name(f"w{w}", l) / "T_weights.pth.tar") for w in WIDTHS for l in LAMBDAS]
     specs += [f"bmshj2018-q{q}" for q in range(1, len(LAMBDAS) + 1)]
     cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")),
                platform.processor())
@@ -336,10 +359,10 @@ def context_plot(res: Path, refs: Path) -> None:
     p = curves["jpeg"]
     ax.plot([q["bpp"] for q in p], [q["psnr"] for q in p], color="black", marker=".", linestyle="--",
             linewidth=1.2, label="JPEG 4:2:0")
-    for w, c in COLORS.items():
+    for w in WIDTHS:
         p = curves[f"w{w}_T"]
-        ax.plot([q["bpp"] for q in p], [q["psnr"] for q in p], color=c, marker="o", markersize=4,
-                linewidth=1.2, label=f"W{w} (T)")
+        ax.plot([q["bpp"] for q in p], [q["psnr"] for q in p], color=COLORS[f"w{w}"], marker="o",
+                markersize=4, linewidth=1.2, label=f"W{w} (T)")
     ax.set_xlim(0, 0.8)
     ax.set_ylim(23.5, 37)
     ax.set_xlabel("bpp")
@@ -375,7 +398,7 @@ def qualitative(res: Path) -> None:
     out_dir = res / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)
     methods: list[tuple[str, list[str]]] = [("JPEG", [f"jpeg_q{q}" for q in common.JPEG_QUALITIES])]
-    methods += [(f"W{w} (T)", [str(res / "runs" / run_name(w, l) / "T_weights.pth.tar") for l in LAMBDAS])
+    methods += [(f"W{w} (T)", [str(res / "runs" / run_name(f"w{w}", l) / "T_weights.pth.tar") for l in LAMBDAS])
                 for w in WIDTHS]
     methods.append(("bmshj2018", [f"bmshj2018-q{q}" for q in range(1, 5)]))
     models = {}
@@ -417,40 +440,54 @@ def qualitative(res: Path) -> None:
 
 # --- training curves ---------------------------------------------------------------------
 def training_curves(res: Path) -> None:
+    """Validation PSNR and bpp against training hours, one figure per TRAINING_FIGURES entry.
+    Runs without a log.csv yet are left out; a figure with none of its runs is not written."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    fig, axes = plt.subplots(2, 4, figsize=(13, 5.5), sharex=True)
-    for j, lmbda in enumerate(LAMBDAS):
-        for w, c in COLORS.items():
-            d = res / "runs" / run_name(w, lmbda)
-            log = _read_log(d / "log.csv")
-            hours = [r["elapsed_s"] / 3600 for r in log]
-            axes[0, j].plot(hours, [r["val_psnr"] for r in log], color=c, linewidth=1, label=f"W{w}")
-            axes[1, j].plot(hours, [r["val_bpp"] for r in log], color=c, linewidth=1)
-            b = _meta(d / "B_weights.pth.tar")
-            if w != 128:  # W128's B is its T
-                axes[0, j].axvline(b["elapsed_s"] / 3600, color=c, linestyle=":", linewidth=0.8)
-            for prev, r in zip(log, log[1:]):  # LR halvings
-                if r["lr"] < prev["lr"]:
-                    axes[0, j].plot(r["elapsed_s"] / 3600, r["val_psnr"], marker="v", color=c, markersize=5)
-        axes[0, j].set_title(f"λ = {lmbda}")
-        axes[0, j].set_ylim(bottom=max(axes[0, j].get_ylim()[0], 20))
-        axes[1, j].set_xlabel("training hours (excl. validation)")
-        for ax in axes[:, j]:
-            ax.grid(True, alpha=0.3)
-    axes[0, 0].set_ylabel("val PSNR [dB]")
-    axes[1, 0].set_ylabel("val bpp (entropy estimate)")
-    axes[0, 0].legend(fontsize="small")
-    fig.suptitle("DIV2K validation crops (100 × 512²) every 5,000 iterations; dotted: B reached; ▼: LR halved",
-                 fontsize=9)
-    fig.tight_layout()
-    out = res / "figures" / "training_curves.pdf"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out)
-    fig.savefig(out.with_suffix(".png"), dpi=150)
-    plt.close(fig)
-    print(f"wrote {out}")
+    for stem, title, variants in TRAINING_FIGURES:
+        logs = {(v, l): res / "runs" / run_name(v, l) for v in variants for l in LAMBDAS}
+        logs = {k: d for k, d in logs.items() if (d / "log.csv").exists()}
+        if not logs:
+            print(f"skipped {stem}: none of its runs has a log.csv")
+            continue
+        fig, axes = plt.subplots(2, 4, figsize=(13, 5.5), sharex=True)
+        for j, lmbda in enumerate(LAMBDAS):
+            for v in variants:
+                if (v, lmbda) not in logs:
+                    continue
+                d, c = logs[v, lmbda], COLORS[v]
+                log = _read_log(d / "log.csv")
+                hours = [r["elapsed_s"] / 3600 for r in log]
+                axes[0, j].plot(hours, [r["val_psnr"] for r in log], color=c, linewidth=1, label=LABELS[v])
+                axes[1, j].plot(hours, [r["val_bpp"] for r in log], color=c, linewidth=1)
+                if v != "w128" and (d / "B_weights.pth.tar").exists():  # W128's B is its T
+                    b = _meta(d / "B_weights.pth.tar")
+                    axes[0, j].axvline(b["elapsed_s"] / 3600, color=c, linestyle=":", linewidth=0.8)
+                for prev, r in zip(log, log[1:]):  # LR halvings
+                    if r["lr"] < prev["lr"]:
+                        axes[0, j].plot(r["elapsed_s"] / 3600, r["val_psnr"], marker="v", color=c, markersize=5)
+            axes[0, j].set_title(f"λ = {lmbda}")
+            axes[0, j].set_ylim(bottom=max(axes[0, j].get_ylim()[0], 20))
+            axes[1, j].set_xlabel("training hours (excl. validation)")
+            for ax in axes[:, j]:
+                ax.grid(True, alpha=0.3)
+        axes[0, 0].set_ylabel("val PSNR [dB]")
+        axes[1, 0].set_ylabel("val bpp (entropy estimate)")
+        # Legend from every panel, so a variant missing at the first lambda is still listed.
+        handles = {h.get_label(): h for ax in axes[0] for h in ax.get_lines()
+                   if not h.get_label().startswith("_")}
+        axes[0, 0].legend([handles[LABELS[v]] for v in variants if LABELS[v] in handles],
+                          [LABELS[v] for v in variants if LABELS[v] in handles], fontsize="small")
+        fig.suptitle(f"{title}: DIV2K validation crops (100 × 512²) every 5,000 iterations; "
+                     f"dotted: B reached; ▼: LR halved", fontsize=9)
+        fig.tight_layout()
+        out = res / "figures" / f"{stem}.pdf"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out)
+        fig.savefig(out.with_suffix(".png"), dpi=150)
+        plt.close(fig)
+        print(f"wrote {out}")
 
 
 def main() -> None:

@@ -1,4 +1,5 @@
-"""Validation of evaluate.py on small synthetic images (no Kodak or downloads needed).
+"""Validation of evaluate.py on small synthetic images (no Kodak or downloads needed), and of
+the model variants: building, checkpoints, complexity and training steps on the CPU.
 
     python -m unittest discover -s tests
 """
@@ -14,12 +15,17 @@ from unittest import mock
 
 import numpy as np
 import torch
-from compressai.models import ScaleHyperprior
+from compressai.layers import GDN
+from compressai.losses import RateDistortionLoss
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import common  # noqa: E402
 import evaluate as ev  # noqa: E402
+import report_results as rr  # noqa: E402
+import train  # noqa: E402
+
+NEW_VARIANTS = ("w64m48", "w64m192", "t64", "w96")
 
 
 def _smooth_image(h: int, w: int, seed: int) -> np.ndarray:
@@ -53,14 +59,17 @@ class EvaluateTest(unittest.TestCase):
             self.assertEqual(reader.fieldnames, common.CSV_COLUMNS)
             return list(reader)
 
-    def _checkpoint(self, width: int = 32, lmbda: float = 0.0035, reading: str = "B") -> Path:
+    def _checkpoint(self, variant: str = "w32", lmbda: float = 0.0035,
+                    reading: common.Reading = "B", legacy: bool = False) -> Path:
+        """An untrained model's weights file, saved the way train.py saves one. legacy=True
+        leaves out "variant", like the files written before the variants existed."""
         torch.manual_seed(0)
-        n, m = common.WIDTHS[width]
-        model = ScaleHyperprior(n, m)
-        path = self.root / f"{reading}_weights.pth.tar"
-        torch.save({"state_dict": model.state_dict(), "N": n, "M": m, "width": width,
-                    "lmbda": lmbda, "iteration": 10, "reading": reading,
-                    "gpu_name": "cpu", "elapsed_s": 1.0}, path)
+        model = common.build_model(variant)
+        weights = dict(train._weights(model, variant, lmbda, 10, reading, "cpu", 1.0))
+        if legacy:
+            del weights["variant"]
+        path = self.root / f"{variant}_{reading}_weights.pth.tar"
+        torch.save(weights, path)
         return path
 
     def test_jpeg_sweep(self) -> None:
@@ -101,25 +110,51 @@ class EvaluateTest(unittest.TestCase):
             self.assertTrue(math.isfinite(r["psnr"]))
 
     def test_learned_bitstream_roundtrip(self) -> None:
-        model, _ = common.load_model(self._checkpoint())
-        img = self.images["img_b"]
-        data = ev._encode_learned(model, img)
-        h, w, ny, nz = ev.HEADER.unpack_from(data)
-        self.assertEqual((h, w), img.shape[:2])
-        self.assertEqual(len(data), ev.HEADER.size + ny + nz)
-        rec = ev._decode_learned(model, data)
-        self.assertEqual(rec.shape, img.shape)
-        self.assertEqual(rec.dtype, np.uint8)
-        # Decoding from bytes matches the model's direct (non-entropy-coded) reconstruction.
-        x = torch.from_numpy(img).permute(2, 0, 1).unsqueeze(0).float() / 255
-        left, right, top, bottom = ev._padding(*img.shape[:2])
-        with torch.inference_mode():
-            x_hat = model(torch.nn.functional.pad(x, (left, right, top, bottom)))["x_hat"]
-        ref = (x_hat[0, :, top:top + h, left:left + w].clamp(0, 1) * 255).round()
-        diff = np.abs(ref.permute(1, 2, 0).numpy() - rec.astype(np.float32))
-        self.assertLessEqual(diff.mean(), 0.5)
-        with self.assertRaises(ValueError):
-            ev._decode_learned(model, data[:-1])
+        img = self.images["img_b"]  # 257 x 193
+        for variant in ("w32", "t64"):  # t64: the tapered decoder, reloaded from its checkpoint
+            with self.subTest(variant=variant):
+                model, _ = common.load_model(self._checkpoint(variant))
+                data = ev._encode_learned(model, img)
+                h, w, ny, nz = ev.HEADER.unpack_from(data)
+                self.assertEqual((h, w), img.shape[:2])
+                self.assertEqual(len(data), ev.HEADER.size + ny + nz)
+                rec = ev._decode_learned(model, data)
+                self.assertEqual(rec.shape, img.shape)
+                self.assertEqual(rec.dtype, np.uint8)
+                # Decoding from bytes matches the model's direct (non-entropy-coded) reconstruction.
+                x = torch.from_numpy(img).permute(2, 0, 1).unsqueeze(0).float() / 255
+                left, right, top, bottom = ev._padding(*img.shape[:2])
+                with torch.inference_mode():
+                    x_hat = model(torch.nn.functional.pad(x, (left, right, top, bottom)))["x_hat"]
+                ref = (x_hat[0, :, top:top + h, left:left + w].clamp(0, 1) * 255).round()
+                diff = np.abs(ref.permute(1, 2, 0).numpy() - rec.astype(np.float32))
+                self.assertLessEqual(diff.mean(), 0.5)
+                with self.assertRaises(ValueError):
+                    ev._decode_learned(model, data[:-1])
+
+    def test_tapered_checkpoint_reloads(self) -> None:
+        path = self._checkpoint("t64")
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        self.assertEqual((saved["variant"], saved["N"], saved["M"], saved["width"]),
+                         ("t64", 64, 96, 64))
+        model, info = common.load_model(path)
+        self.assertEqual(info, {"model_id": "t64_l0.0035_B", "family": "ours", "variant": "t64",
+                                "width": 64, "lmbda": 0.0035, "reading": "B"})
+        self.assertEqual([l.out_channels for l in model.g_s
+                          if isinstance(l, torch.nn.ConvTranspose2d)], [128, 80, 32, 3])
+        # The tapered decoder's weights are the saved ones.
+        loaded = model.state_dict()
+        for k, v in saved["state_dict"].items():
+            if k.startswith("g_s."):
+                self.assertTrue(torch.equal(loaded[k], v), k)
+
+    def test_checkpoint_without_variant(self) -> None:
+        path = self._checkpoint("w64", legacy=True)
+        self.assertNotIn("variant", torch.load(path, map_location="cpu", weights_only=True))
+        model, info = common.load_model(path)
+        self.assertEqual((info["variant"], info["model_id"], info["width"]),
+                         ("w64", "w64_l0.0035_B", 64))
+        self.assertEqual((model.N, model.M), (64, 96))
 
     def test_padding(self) -> None:
         self.assertEqual(ev._padding(512, 768), (0, 0, 0, 0))
@@ -146,6 +181,88 @@ class EvaluateTest(unittest.TestCase):
         ckpt = self._checkpoint()
         with self.assertRaises(ValueError):
             ev.evaluate([ckpt, ckpt], "toy")
+
+
+class VariantTest(unittest.TestCase):
+    def test_every_variant_builds(self) -> None:
+        for variant, (n, m, decoder) in common.VARIANTS.items():
+            with self.subTest(variant=variant):
+                model = common.build_model(variant)
+                self.assertEqual((model.N, model.M), (n, m))
+                self.assertEqual(model.g_a[0].out_channels, n)   # analysis filters
+                self.assertEqual(model.g_a[-1].out_channels, m)  # latent channels
+                self.assertEqual(model.g_s[0].in_channels, m)
+                self.assertEqual(model.g_s[-1].out_channels, 3)
+                self.assertEqual(model.entropy_bottleneck.channels, n)
+                if decoder == "uniform":
+                    self.assertEqual([l.out_channels for l in model.g_s[:-1:2]], [n, n, n])
+        # The first three variants are the WIDTHS of the first pass.
+        for width, nm in common.WIDTHS.items():
+            self.assertEqual(tuple(common.VARIANTS[f"w{width}"][:2]), nm)
+        with self.assertRaises(ValueError):
+            common.build_model("w48")
+
+    def test_run_name(self) -> None:
+        self.assertEqual(common.run_name("w64", 0.0035), "w64_l0.0035")  # unchanged
+        self.assertEqual(common.run_name("w64m192", 0.013), "w64m192_l0.0130")
+        self.assertEqual(common.run_name("t64", 0.0018), "t64_l0.0018")
+
+    def test_tapered_decoder(self) -> None:
+        t64, w64 = common.build_model("t64"), common.build_model("w64")
+        deconvs = [l for l in t64.g_s if isinstance(l, torch.nn.ConvTranspose2d)]
+        self.assertEqual([(l.in_channels, l.out_channels) for l in deconvs],
+                         [(96, 128), (128, 80), (80, 32), (32, 3)])
+        gdns = [l for l in t64.g_s if isinstance(l, GDN)]
+        self.assertEqual([g.beta.numel() for g in gdns], [128, 80, 32])
+        self.assertTrue(all(g.inverse for g in gdns))
+        # Same layer order as the default g_s: the state_dict keys are W64's, and everything
+        # outside g_s has W64's shapes.
+        self.assertEqual(list(t64.state_dict()), list(w64.state_dict()))
+        for k, v in w64.state_dict().items():
+            if not k.startswith("g_s."):
+                self.assertEqual(t64.state_dict()[k].shape, v.shape, k)
+        # Each layer doubles the resolution: 1/16 -> 1/8 -> 1/4 -> 1/2 -> full.
+        with torch.no_grad():
+            self.assertEqual(t64.g_s(torch.zeros(1, 96, 4, 6)).shape, (1, 3, 64, 96))
+
+    def test_decoder_macs(self) -> None:
+        h, w = rr.KODAK_HW
+        y = torch.zeros(1, 96, h // 16, w // 16)
+        # The decoder convolutions cost the same: 9.8 kMAC/pixel for both.
+        for variant in ("w64", "t64"):
+            g_s = common.build_model(variant).g_s
+            self.assertEqual(rr._macs(g_s, y, gdn=False), 9800 * h * w, variant)
+        # With IGDN counted, the whole decoder (g_s + h_s): 11.05 vs 11.48 kMAC/pixel.
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = {r["variant"]: r for r in rr.complexity(Path(tmp))}
+        self.assertEqual(list(rows), list(common.VARIANTS))
+        self.assertEqual(rows["t64"]["kmac_per_px_decoder"], 11.05)
+        self.assertEqual(rows["w64"]["kmac_per_px_decoder"], 11.48)
+        self.assertEqual(rows["t64"]["kmac_per_px_encoder"], rows["w64"]["kmac_per_px_encoder"])
+
+    def test_train_steps_on_cpu(self) -> None:
+        x = torch.rand(2, 3, 64, 64, generator=torch.Generator().manual_seed(0))
+        criterion = RateDistortionLoss(lmbda=0.0035)
+        for variant in NEW_VARIANTS:
+            with self.subTest(variant=variant):
+                torch.manual_seed(0)
+                model, optimizer, aux_optimizer = train._build(variant, torch.device("cpu"))
+                model.train()
+                g_s_before = {k: v.clone() for k, v in model.g_s.state_dict().items()}
+                for _ in range(3):
+                    losses = train._train_step(model, criterion, optimizer, aux_optimizer, x)
+                    self.assertEqual(losses.shape, (4,))  # loss, bpp, mse, aux_loss
+                    self.assertTrue(torch.isfinite(losses).all(), losses)
+                self.assertFalse(all(torch.equal(g_s_before[k], v)
+                                     for k, v in model.g_s.state_dict().items()))
+
+    def test_train_argument_checks(self) -> None:
+        # Checked before the GPU, so they run on any machine.
+        with self.assertRaises(ValueError):
+            train.train("w48", 0.0035, B=103924, T_hours=4)
+        for variant in NEW_VARIANTS:  # only w128 may leave out B
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                train.train(variant, 0.0035, B=None, T_hours=4)
 
 
 if __name__ == "__main__":

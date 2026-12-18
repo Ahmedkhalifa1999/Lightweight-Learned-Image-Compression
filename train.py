@@ -1,14 +1,16 @@
 """Train one ScaleHyperprior run. OWNER: Ahmed.
 Start from CompressAI's examples/train.py.
 
-    python train.py --width 64 --lmbda 0.0035 --B 216000 --T-hours 12 [--resume]
-    python train.py --width 64 --lmbda 0.0067 --time-minutes 30        # Week-4 timing
+    python train.py --variant w64 --lmbda 0.0035 --B 103924 --T-hours 4 [--resume]
+    python train.py --variant w64 --lmbda 0.0067 --time-minutes 30        # Week-4 timing
 
-Two GPUs (Kaggle "GPU T4 x2"): give one lambda per GPU. Both runs have the same width, so
+--variant is a key of common.VARIANTS (w32, w64, w96, w128, w64m48, w64m192, t64).
+
+Two GPUs (Kaggle "GPU T4 x2"): give one lambda per GPU. Both runs are the same variant, so
 they share the machine's CPUs the same way, and each gets half the data workers:
 
-    python train.py --width 64 --lmbda 0.0018 0.0035 --gpus 0 1 --B 216000 --T-hours 12
-    python train.py --width 64 --lmbda 0.0067 --time-minutes 30 --gpus 0 1   # timing, paired
+    python train.py --variant w64 --lmbda 0.0018 0.0035 --gpus 0 1 --B 103924 --T-hours 4
+    python train.py --variant w64 --lmbda 0.0067 --time-minutes 30 --gpus 0 1   # timing, paired
 
 Use the same --gpus for the timing as for the runs, so r_w is measured under the conditions
 the runs train in.
@@ -23,9 +25,9 @@ LR schedule (M1): halve the LR when val loss hasn't improved by >= 0.1% for 5 va
 Converged: this happens again after the 3rd halving. Cap: 1e6 iterations.
 
 Checkpoints (keys in common.py):
-  B    when iteration == --B. Without --B (W128), B is saved together with T: B is defined
-       as the iterations W128 completes in T, so W128 trains first and b_from_w128() reads
-       B for the other widths from its T checkpoints. No separate timing run is needed.
+  B    when iteration == --B. Without --B (W128 only), B is saved together with T: B is
+       defined as the iterations W128 completes in T, so W128 trained first and
+       b_from_w128() read B for the other variants from its T checkpoints (103,924).
   T    when elapsed_s >= --T-hours (elapsed_s excludes validation and checkpoint writing)
   end  converged or cap (--phase converge, M3)
   If training converges before B or T, the final state is also saved as that checkpoint.
@@ -64,8 +66,8 @@ from PIL import Image
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, Dataset
 
-from common import (DATA_DIR, LAMBDAS, RUNS_DIR, TRAIN_GPU, WIDTHS, Checkpoint, Reading,
-                    Weights, run_name, seed_everything)
+from common import (DATA_DIR, LAMBDAS, RUNS_DIR, TRAIN_GPU, VARIANTS, Checkpoint, Reading,
+                    Weights, build_model, run_name, seed_everything)
 
 # --- training settings (M1) -----------------------------------------------------------------
 SEED = 0
@@ -83,6 +85,7 @@ MAX_HALVINGS = 3             # the next plateau after the 3rd halving means conv
 WARMUP_S = 120               # timing mode: seconds discarded before measuring
 MAX_WORKERS = 4              # data workers for a run alone on the machine (Kaggle: 4 CPU cores)
 TIMING_PREFIX = "r_w="       # timing mode's result line, read back by time_throughput_parallel
+B_VARIANT = "w128"           # the only variant that may train without B: its T defines B
 
 LOG_COLUMNS = ["iteration", "elapsed_s", "wall_s", "lr", "it_per_s",
                "train_loss", "train_bpp", "train_mse", "aux_loss",
@@ -184,16 +187,16 @@ def _train_device(gpu: int = 0) -> torch.device:
     return device
 
 
-def _build(width: int, device: torch.device
+def _build(variant: str, device: torch.device
            ) -> tuple[ScaleHyperprior, torch.optim.Optimizer, torch.optim.Optimizer]:
-    """ScaleHyperprior(N, M) and its two Adam optimizers, as in CompressAI's examples/train.py.
+    """The variant's model (common.build_model()) and its two Adam optimizers, as in
+    CompressAI's examples/train.py.
 
     net_aux_optimizer gives the main optimizer every parameter except the entropy bottleneck's
     `quantiles`, and the aux optimizer only those. Fused Adam (one kernel for all parameters)
     is used on the GPU; it computes the same update as the default Adam.
     """
-    N, M = WIDTHS[width]
-    model = ScaleHyperprior(N, M).to(device)
+    model = build_model(variant).to(device)
     fused = device.type == "cuda"
     opts = net_aux_optimizer(model, {"net": {"type": "Adam", "lr": LR, "fused": fused},
                                      "aux": {"type": "Adam", "lr": AUX_LR, "fused": fused}})
@@ -359,6 +362,15 @@ def _append_log(path: Path, row: dict[str, Any]) -> None:
         writer.writerow(row)
 
 
+def _weights(model: ScaleHyperprior, variant: str, lmbda: float, iteration: int,
+             reading: Reading, gpu_name: str, elapsed_s: float) -> Weights:
+    """The dict train() saves as <reading>_weights.pth.tar (and inside <reading>.pth.tar)."""
+    N, M, _ = VARIANTS[variant]
+    return {"state_dict": model.state_dict(), "variant": variant, "N": N, "M": M,
+            "width": N, "lmbda": lmbda, "iteration": iteration, "reading": reading,
+            "gpu_name": gpu_name, "elapsed_s": elapsed_s}
+
+
 def _save_atomic(obj: Any, path: Path) -> None:
     """torch.save to a temporary file, then rename, so a session killed mid-write never
     leaves a truncated checkpoint behind."""
@@ -368,7 +380,7 @@ def _save_atomic(obj: Any, path: Path) -> None:
 
 
 # --- public functions ------------------------------------------------------------------------
-def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None = None,
+def train(variant: str, lmbda: float, B: int | None = None, T_hours: float | None = None,
           phase: Literal["first", "converge"] = "first", resume: bool = False,
           stop_after_hours: float | None = None, gpu: int = 0,
           num_workers: int | None = None) -> Path:
@@ -376,7 +388,7 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
 
     Call it once per Kaggle session with resume=True from the second session on:
 
-        train(64, 0.0035, B=216000, T_hours=12, resume=True, stop_after_hours=11.5)
+        train("w64", 0.0035, B=103924, T_hours=4, resume=True, stop_after_hours=8.9)
 
     Behavior (details in the module docstring):
         Validates every 5,000 iterations, appends a row to log.csv and saves latest.pth.tar.
@@ -387,12 +399,12 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
         calling again with resume=True continues where it stopped.
 
     Args:
-        width: 32, 64 or 128 (see common.WIDTHS for N and M).
+        variant: A key of common.VARIANTS, e.g. "w64" or "t64".
         lmbda: Rate-distortion weight, one of common.LAMBDAS.
         B: Iteration of the equal-iteration checkpoint. None: this run's B is its T, so the
             T checkpoint is also saved as B. That is how W128 runs: B is defined as the
             iterations W128 completes in T, so W128's own T checkpoints give B for the other
-            widths (see b_from_w128()).
+            variants (see b_from_w128()).
         T_hours: Training time of the equal-time checkpoint, excluding validation and
             checkpoint writing. Required for phase="first".
         phase: "first" for the M2 first pass, "converge" to train on toward convergence (M3).
@@ -407,27 +419,26 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
 
     Raises:
         RuntimeError: The GPU is not common.TRAIN_GPU.
-        ValueError: width is not 32, 64 or 128; phase="first" without T_hours, or without B
-            for a width other than 128; no GPU number `gpu`; or latest.pth.tar belongs to a
-            different width or lambda.
+        ValueError: variant is not in common.VARIANTS; phase="first" without T_hours, or
+            without B for a variant other than w128; no GPU number `gpu`; or latest.pth.tar
+            belongs to a different variant or lambda.
         FileNotFoundError: resume=True but there is no latest.pth.tar.
         FileExistsError: resume=False but the run already has a latest.pth.tar.
     """
     wall_start = time.perf_counter()
+    if variant not in VARIANTS:
+        raise ValueError(f"variant must be one of {list(VARIANTS)}, got {variant!r}")
     if phase == "first" and T_hours is None:
         raise ValueError('phase="first" needs T_hours')
-    if phase == "first" and B is None and width != max(WIDTHS):
-        # Only the widest model defines B; a narrower one without B would save B at its own
-        # T, which is a different iteration count, so the equal-iteration reading would be lost.
-        raise ValueError(f"W{width} needs B; only W{max(WIDTHS)} may leave it out "
-                         f"(use b_from_w128() once the W{max(WIDTHS)} runs have T)")
-    if width not in WIDTHS:
-        raise ValueError(f"width must be one of {sorted(WIDTHS)}, got {width}")
+    if phase == "first" and B is None and variant != B_VARIANT:
+        # Only W128 defines B; another variant without B would save B at its own T, which is
+        # a different iteration count, so the equal-iteration reading would be lost.
+        raise ValueError(f"{variant} needs B; only {B_VARIANT} may leave it out")
     device = _train_device(gpu)
     gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else str(device)
     workers = default_workers() if num_workers is None else num_workers
 
-    run_dir = RUNS_DIR / run_name(width, lmbda)
+    run_dir = RUNS_DIR / run_name(variant, lmbda)
     latest = run_dir / "latest.pth.tar"
     if resume and not latest.exists():
         raise FileNotFoundError(f"resume=True but {latest} does not exist")
@@ -437,14 +448,16 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
 
     # --- model, optimizers, schedule: fresh, or restored from latest -------------------------
     seed_everything(SEED)  # the initial weights depend only on the seed
-    model, optimizer, aux_optimizer = _build(width, device)
+    model, optimizer, aux_optimizer = _build(variant, device)
     criterion = RateDistortionLoss(lmbda=lmbda)  # lambda * 255^2 * MSE + bpp
     scheduler = _make_scheduler(optimizer)
     iteration, elapsed_s = 0, 0.0
     if resume:
         ckpt = torch.load(latest, map_location=device, weights_only=True)
-        if (ckpt["width"], ckpt["lmbda"]) != (width, lmbda):
-            raise ValueError(f"{latest} is width {ckpt['width']}, lambda {ckpt['lmbda']}")
+        # A checkpoint from before the variants has no "variant": it is w<width>.
+        ckpt_variant = ckpt.get("variant", f"w{ckpt['width']}")
+        if (ckpt_variant, ckpt["lmbda"]) != (variant, lmbda):
+            raise ValueError(f"{latest} is variant {ckpt_variant}, lambda {ckpt['lmbda']}")
         model.load_state_dict(ckpt["state_dict"])
         optimizer.load_state_dict(ckpt["optimizer"])          # includes any halved LR
         aux_optimizer.load_state_dict(ckpt["aux_optimizer"])
@@ -475,11 +488,7 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
         """Write <reading>.pth.tar with the current state, and for B, T and end also
         <reading>_weights.pth.tar without the optimizer and scheduler states (for evaluation).
         Call with the stopwatch stopped."""
-        weights: Weights = {
-            "state_dict": model.state_dict(), "N": WIDTHS[width][0], "M": WIDTHS[width][1],
-            "width": width, "lmbda": lmbda, "iteration": iteration, "reading": reading,
-            "gpu_name": gpu_name, "elapsed_s": watch.total,
-        }
+        weights = _weights(model, variant, lmbda, iteration, reading, gpu_name, watch.total)
         if reading != "latest":
             # Written first: a full checkpoint on disk then always has its weights file too.
             _save_atomic(weights, run_dir / f"{reading}_weights.pth.tar")
@@ -510,8 +519,10 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
     interval_it, interval_s = iteration, elapsed_s
 
     model.train()
-    print(f"training {run_dir.name} (N, M = {WIDTHS[width]}) on {device} ({gpu_name}), "
-          f"phase {phase!r}, B={B}, T={T_hours} h, {workers} data workers")
+    N, M, decoder = VARIANTS[variant]
+    print(f"training {run_dir.name} (variant {variant}: N={N}, M={M}, {decoder} decoder) on "
+          f"{device} ({gpu_name}), phase {phase!r}, B={B}, T={T_hours} h, "
+          f"{workers} data workers")
     for batch in _make_loader(iteration, workers):
         watch.start()  # no-op while running; restarts after each pause
         x = _to_model_input(batch, device)
@@ -574,7 +585,7 @@ def train(width: int, lmbda: float, B: int | None = None, T_hours: float | None 
     return run_dir  # not reached: the loader ends at MAX_ITERATIONS, handled above
 
 
-def time_throughput(width: int, lmbda: float = 0.0067, minutes: float = 30, gpu: int = 0,
+def time_throughput(variant: str, lmbda: float = 0.0067, minutes: float = 30, gpu: int = 0,
                     num_workers: int | None = None) -> float:
     """Measure training speed for the Week-4 timing.
 
@@ -584,7 +595,7 @@ def time_throughput(width: int, lmbda: float = 0.0067, minutes: float = 30, gpu:
     the measurement, as train() excludes it from elapsed_s.
 
     Args:
-        width: 32, 64 or 128.
+        variant: A key of common.VARIANTS.
         lmbda: Rate-distortion weight. Speed barely depends on it; keep the default.
         minutes: Total measuring time, warm-up included.
         gpu: Which GPU to time. To time two GPUs at once, use time_throughput_parallel().
@@ -595,14 +606,17 @@ def time_throughput(width: int, lmbda: float = 0.0067, minutes: float = 30, gpu:
 
     Raises:
         RuntimeError: The GPU is not common.TRAIN_GPU.
-        ValueError: minutes does not exceed the 2-minute warm-up, or no GPU number `gpu`.
+        ValueError: variant is not in common.VARIANTS, minutes does not exceed the 2-minute
+            warm-up, or no GPU number `gpu`.
     """
+    if variant not in VARIANTS:
+        raise ValueError(f"variant must be one of {list(VARIANTS)}, got {variant!r}")
     if minutes * 60 <= WARMUP_S:
         raise ValueError(f"minutes must exceed the {WARMUP_S / 60:g}-minute warm-up")
     device = _train_device(gpu)
     workers = default_workers() if num_workers is None else num_workers
     seed_everything(SEED)
-    model, optimizer, aux_optimizer = _build(width, device)
+    model, optimizer, aux_optimizer = _build(variant, device)
     criterion = RateDistortionLoss(lmbda=lmbda)
     model.train()
 
@@ -641,7 +655,7 @@ def time_throughput(width: int, lmbda: float = 0.0067, minutes: float = 30, gpu:
     r_w = (iteration - warm_it) / (time.perf_counter() - warm_t - sampling_s)
     clock = float(np.nanmean(clocks)) if clocks else math.nan
     util = float(np.nanmean(utils)) if utils else math.nan
-    print(f"W{width} on {device} ({torch.cuda.get_device_name(device)}), {workers} data "
+    print(f"{variant} on {device} ({torch.cuda.get_device_name(device)}), {workers} data "
           f"workers: {r_w:.3f} it/s over {iteration - warm_it} iterations | mean SM clock "
           f"{clock:.0f} MHz, mean utilization {util:.0f}% ({len(clocks)} samples)")
     return r_w
@@ -703,18 +717,18 @@ def _run_parallel(arg_lists: Sequence[list[str]], gpus: Sequence[int]) -> list[l
     return outputs
 
 
-def train_parallel(width: int, lmbdas: Sequence[float], gpus: Sequence[int] = (0, 1),
+def train_parallel(variant: str, lmbdas: Sequence[float], gpus: Sequence[int] = (0, 1),
                    B: int | None = None, T_hours: float | None = None,
                    phase: Literal["first", "converge"] = "first", resume: bool = False,
                    stop_after_hours: float | None = None) -> list[Path]:
-    """Train several runs of one width at once, one lambda per GPU, each in its own process.
+    """Train several runs of one variant at once, one lambda per GPU, each in its own process.
 
-        train_parallel(64, [0.0018, 0.0035], B=216000, T_hours=12, stop_after_hours=11.5)
+        train_parallel("w64", [0.0018, 0.0035], B=103924, T_hours=4, stop_after_hours=8.9)
 
-    Pairing runs of the same width means both share the CPUs the same way, so every run of a
-    width trains under the same conditions. Time the width with time_throughput_parallel()
-    on the same GPUs, so B and T match those conditions. The other arguments are as in
-    train() and apply to every run.
+    Pairing runs of the same variant means both share the CPUs the same way, so every run of
+    a variant trains under the same conditions. Time the variant with
+    time_throughput_parallel() on the same GPUs, so B and T match those conditions. The other
+    arguments are as in train() and apply to every run.
 
     Returns:
         The run folders, in the order of lmbdas.
@@ -723,7 +737,7 @@ def train_parallel(width: int, lmbdas: Sequence[float], gpus: Sequence[int] = (0
         ValueError: lmbdas and gpus differ in length, or a GPU is listed twice.
         RuntimeError: A run failed (its error is in the printed output).
     """
-    common_args = ["--width", str(width), "--phase", phase]
+    common_args = ["--variant", variant, "--phase", phase]
     if B is not None:
         common_args += ["--B", str(B)]
     if T_hours is not None:
@@ -733,34 +747,35 @@ def train_parallel(width: int, lmbdas: Sequence[float], gpus: Sequence[int] = (0
     if stop_after_hours is not None:
         common_args += ["--stop-after-hours", repr(stop_after_hours)]
     _run_parallel([common_args + ["--lmbda", repr(l)] for l in lmbdas], gpus)
-    return [RUNS_DIR / run_name(width, l) for l in lmbdas]
+    return [RUNS_DIR / run_name(variant, l) for l in lmbdas]
 
 
-def time_throughput_parallel(width: int, gpus: Sequence[int] = (0, 1), lmbda: float = 0.0067,
+def time_throughput_parallel(variant: str, gpus: Sequence[int] = (0, 1), lmbda: float = 0.0067,
                              minutes: float = 30) -> list[float]:
     """time_throughput() on several GPUs at the same time, one process each.
 
     Measures r_w under the conditions of train_parallel() on the same GPUs.
 
     Returns:
-        r_w of each GPU, in the order of gpus. Use their mean as the width's r_w.
+        r_w of each GPU, in the order of gpus. Use their mean as the variant's r_w.
 
     Raises:
         ValueError: A GPU is listed twice.
         RuntimeError: A timing run failed.
     """
-    args = ["--width", str(width), "--lmbda", repr(lmbda), "--time-minutes", repr(minutes)]
+    args = ["--variant", variant, "--lmbda", repr(lmbda), "--time-minutes", repr(minutes)]
     outputs = _run_parallel([args for _ in gpus], gpus)
     return [float(next(line for line in reversed(out) if line.startswith(TIMING_PREFIX))
                   [len(TIMING_PREFIX):]) for out in outputs]
 
 
 def b_from_w128(runs_dir: Path | None = None, lmbdas: Sequence[float] = LAMBDAS) -> int:
-    """B for W32 and W64: the mean iteration at which the W128 runs reached T.
+    """B for the other variants: the mean iteration at which the W128 runs reached T.
 
     B is defined as the iterations W128 completes in T hours (B = r_128 * T). Training W128
     first without B measures exactly that, under the real training conditions, so no separate
     timing run is needed. The mean over the lambdas evens out their small speed differences.
+    For the first-pass W128 runs it is 103,924, which the notebook uses for the new variants.
 
     Args:
         runs_dir: Folder holding the runs; default common.RUNS_DIR.
@@ -775,16 +790,16 @@ def b_from_w128(runs_dir: Path | None = None, lmbdas: Sequence[float] = LAMBDAS)
     runs_dir = RUNS_DIR if runs_dir is None else Path(runs_dir)
     iterations: list[int] = []
     for lmbda in lmbdas:
-        path = runs_dir / run_name(max(WIDTHS), lmbda) / "T_weights.pth.tar"
+        path = runs_dir / run_name(B_VARIANT, lmbda) / "T_weights.pth.tar"
         if not path.exists():
-            raise FileNotFoundError(f"{path} does not exist; train every W{max(WIDTHS)} run "
-                                    f"to T before the narrower widths")
+            raise FileNotFoundError(f"{path} does not exist; train every {B_VARIANT} run "
+                                    f"to T before the other variants")
         iterations.append(torch.load(path, map_location="cpu", weights_only=True)["iteration"])
     return round(sum(iterations) / len(iterations))
 
 
 def budget(H_hours: float, r_128: float, gpus: int = 1, overhead_hours: float = 3.0,
-           runs: int = len(WIDTHS) * len(LAMBDAS)) -> tuple[float, int]:
+           runs: int = 3 * len(LAMBDAS)) -> tuple[float, int]:
     """Compute the per-run training budget of the M2 first pass.
 
         T = (H - overhead) / ceil(runs / gpus),   B = r_128 * T
@@ -800,7 +815,7 @@ def budget(H_hours: float, r_128: float, gpus: int = 1, overhead_hours: float = 
         gpus: GPUs training at once, 1 or 2.
         overhead_hours: Quota used for anything but training time: the timing runs, session
             start-up (installing packages), validation, checkpoints and a safety margin.
-        runs: Number of runs; default the 12 of the MVP (3 widths x 4 lambdas).
+        runs: Number of runs; default the 12 of the MVP (w32, w64, w128 x 4 lambdas).
 
     Returns:
         (T_hours, B): training hours per run, and the number of iterations W128 completes in
@@ -826,7 +841,7 @@ def main() -> None:
     via train_parallel() or time_throughput_parallel(), which call this again with one GPU.
     """
     p = argparse.ArgumentParser()
-    p.add_argument("--width", type=int, required=True, choices=[32, 64, 128])  # common.WIDTHS
+    p.add_argument("--variant", required=True, choices=list(VARIANTS))  # common.VARIANTS
     p.add_argument("--lmbda", type=float, nargs="+", required=True,  # nargs="+": one or more
                    help="one per GPU when training; one when timing")
     p.add_argument("--gpus", type=int, nargs="+", default=[0], help="e.g. 0 1 on GPU T4 x2")
@@ -842,23 +857,23 @@ def main() -> None:
         if len(args.lmbda) != 1:
             p.error("timing takes one --lmbda")
         if len(args.gpus) == 1:
-            r = time_throughput(args.width, args.lmbda[0], args.time_minutes, args.gpus[0],
+            r = time_throughput(args.variant, args.lmbda[0], args.time_minutes, args.gpus[0],
                                 args.workers)
             print(f"{TIMING_PREFIX}{r!r}")  # read back by time_throughput_parallel()
         else:
-            rs = time_throughput_parallel(args.width, args.gpus, args.lmbda[0],
+            rs = time_throughput_parallel(args.variant, args.gpus, args.lmbda[0],
                                           args.time_minutes)
-            print(f"W{args.width}: {', '.join(f'{r:.3f}' for r in rs)} it/s; "
+            print(f"{args.variant}: {', '.join(f'{r:.3f}' for r in rs)} it/s; "
                   f"mean r_w = {sum(rs) / len(rs):.3f} it/s")
     elif len(args.gpus) == 1:
         if len(args.lmbda) != 1:
             p.error("one GPU trains one --lmbda; give --gpus 0 1 for two")
-        train(args.width, args.lmbda[0], args.B, args.T_hours, args.phase, args.resume,
+        train(args.variant, args.lmbda[0], args.B, args.T_hours, args.phase, args.resume,
               args.stop_after_hours, args.gpus[0], args.workers)
     else:
         if len(args.lmbda) != len(args.gpus):
             p.error(f"give one --lmbda per GPU: {len(args.lmbda)} for {len(args.gpus)} GPUs")
-        train_parallel(args.width, args.lmbda, args.gpus, args.B, args.T_hours, args.phase,
+        train_parallel(args.variant, args.lmbda, args.gpus, args.B, args.T_hours, args.phase,
                        args.resume, args.stop_after_hours)
 
 
