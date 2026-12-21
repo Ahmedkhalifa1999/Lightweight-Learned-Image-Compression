@@ -313,9 +313,10 @@ class VariantTest(unittest.TestCase):
                 self.assertEqual(model.entropy_bottleneck.channels, n)
                 if decoder == "uniform":
                     self.assertEqual([l.out_channels for l in model.g_s[:-1:2]], [n, n, n])
-        # The first three variants are the WIDTHS of the first pass.
-        for width, nm in common.WIDTHS.items():
-            self.assertEqual(tuple(common.VARIANTS[f"w{width}"][:2]), nm)
+        # The widths of the first 12 runs keep their N and M: checkpoints written before the
+        # variants existed are loaded as w<width>.
+        self.assertEqual({v: tuple(common.VARIANTS[v][:2]) for v in ("w32", "w64", "w128")},
+                         {"w32": (32, 48), "w64": (64, 96), "w128": (128, 192)})
         with self.assertRaises(ValueError):
             common.build_model("w48")
 

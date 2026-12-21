@@ -59,9 +59,6 @@ VARIANTS: dict[str, Variant] = {
 # g_s channels of the tapered decoder at 1/8, 1/4 and 1/2 resolution: wide where the image is
 # small, narrow where it is large. Its convolutions cost the same MACs as W64's uniform g_s.
 TAPERED_CHANNELS: tuple[int, int, int] = (128, 80, 32)
-# Width tag -> (N, M) of the first three variants. Kept only until the evaluation scripts use
-# VARIANTS instead; then it goes.
-WIDTHS: dict[int, tuple[int, int]] = {32: (32, 48), 64: (64, 96), 128: (128, 192)}
 JPEG_QUALITIES = range(5, 100, 5)  # 5, 10, ..., 95 (the end value 100 is excluded)
 # All training and timing runs must use this GPU, so the equal-time comparison is fair.
 # The string is what torch.cuda.get_device_name() returns for a Kaggle T4.
