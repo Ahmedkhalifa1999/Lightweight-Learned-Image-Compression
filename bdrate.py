@@ -1,12 +1,15 @@
 """BD-rate tables from the per-image CSVs. OWNER: Moatsm.
 
     python bdrate.py --dataset kodak
+    python bdrate.py --dataset tecnick
 
 Average bpp and each metric over images per model_id, then group into curves (4 points each):
-"jpeg", "bmshj2018", and ours as "w64_B", "w64_T", ...
+"jpeg", "bmshj2018", and ours as "<variant>_<reading>": "w64_B", "t64_T", "w64m48_T", ...
 
 BD-rate (VCEG-M33): cubic fit of log(rate) vs distortion, over the overlapping range.
-Tables, for PSNR and MS-SSIM dB: every curve vs jpeg; w32_X and w64_X vs w128_X (same reading).
+Tables, for PSNR and MS-SSIM dB: every curve vs jpeg; and within each comparison group
+(GROUPS), every variant vs the group's anchor at the same reading:
+    width sweep: w32, w64, w96 vs w128;  ablation: w64m48, w64m192, t64 vs w64.
 Each BD-rate averages over its own quality range (where the two curves overlap), printed next
 to it: BD-rates over different ranges are not directly comparable (e.g. W32 reaches lower
 quality than W128, so "w32_T vs jpeg" covers only the low-quality end).
@@ -27,6 +30,15 @@ import numpy as np
 import common
 
 METRICS: tuple[str, ...] = ("psnr", "msssim_db")
+# Comparison group -> (anchor, its variants, the anchor among them). plots.py draws one figure
+# per group.
+GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "width": ("w128", ("w32", "w64", "w96", "w128")),
+    "ablation": ("w64", ("w64", "w64m48", "w64m192", "t64")),
+}
+# Variant -> the variant it is compared against at the same reading (from GROUPS).
+ANCHORS: dict[str, str] = {v: anchor for anchor, variants in GROUPS.values()
+                           for v in variants if v != anchor}
 
 
 class Point(TypedDict):
@@ -39,14 +51,18 @@ class Point(TypedDict):
 
 
 def _curve_name(row: dict[str, str]) -> str:
-    """Curve a CSV row belongs to: "jpeg", "bmshj2018" or "w<width>_<reading>"."""
+    """Curve a CSV row belongs to: "jpeg", "bmshj2018" or "<variant>_<reading>".
+
+    Rows from CSVs written before the variants existed have no variant; they are w<width>.
+    """
     family = row["family"]
     if family == "jpeg":
         return "jpeg"
     if family == "pretrained":
         return "bmshj2018"
     if family == "ours":
-        return f"w{int(row['width'])}_{row['reading']}"
+        variant = row.get("variant") or f"w{int(row['width'])}"
+        return f"{variant}_{row['reading']}"
     raise ValueError(f"unknown family {family!r} for model_id {row['model_id']!r}")
 
 
@@ -54,7 +70,7 @@ def load_curves(dataset: str = "kodak") -> dict[str, list[Point]]:
     """Read results/<dataset>/*.csv and return the RD curves, also used by plots.py.
 
     bpp, PSNR and MS-SSIM dB are averaged over images per model_id; the model_ids are then
-    grouped into curves ("jpeg", "bmshj2018", "w64_B", ...), each sorted by bpp.
+    grouped into curves ("jpeg", "bmshj2018", "w64_B", "t64_T", ...), each sorted by bpp.
 
     Raises:
         FileNotFoundError: results/<dataset>/ has no CSVs.
@@ -110,11 +126,13 @@ def overlap(dist_anchor: Sequence[float], dist_test: Sequence[float]) -> tuple[f
 
 
 def bd_rate(rate_anchor: Sequence[float], dist_anchor: Sequence[float],
-            rate_test: Sequence[float], dist_test: Sequence[float]) -> float:
+            rate_test: Sequence[float], dist_test: Sequence[float],
+            rng: tuple[float, float] | None = None) -> float:
     """Average bitrate difference between two RD curves at equal quality (VCEG-M33).
 
     Fits log(rate) as a cubic polynomial of distortion for each curve, integrates both
-    over the distortion range they share, and converts the mean difference to percent.
+    over the distortion range they share (or over rng), and converts the mean difference
+    to percent.
 
         bd_rate(r, d, r, d) == 0.0
         bd_rate(r, d, [0.9 * x for x in r], d) == -10.0   # test uses 10% fewer bits
@@ -124,13 +142,16 @@ def bd_rate(rate_anchor: Sequence[float], dist_anchor: Sequence[float],
         dist_anchor: Anchor curve quality in dB (PSNR or MS-SSIM dB), same order.
         rate_test: Test curve rates in bpp.
         dist_test: Test curve quality in dB, same metric as dist_anchor.
+        rng: Quality range (lo, hi) to average over, within the shared range; used to compare
+            several BD-rates over one range. Default: the whole shared range.
 
     Returns:
         Bitrate change of test relative to anchor, in percent.
 
     Raises:
         ValueError: A curve has fewer than 4 points, the lengths of a curve's rates and
-            distortions differ, or the two distortion ranges do not overlap.
+            distortions differ, the two distortion ranges do not overlap, or rng is empty
+            or reaches outside the shared range (which would extrapolate a fit).
     """
     ra, da = np.asarray(rate_anchor, float), np.asarray(dist_anchor, float)
     rt, dt = np.asarray(rate_test, float), np.asarray(dist_test, float)
@@ -142,6 +163,10 @@ def bd_rate(rate_anchor: Sequence[float], dist_anchor: Sequence[float],
         if not (np.all(np.isfinite(r)) and np.all(np.isfinite(d)) and np.all(r > 0)):
             raise ValueError(f"{name}: rates must be positive and all values finite")
     lo, hi = overlap(da, dt)
+    if rng is not None:
+        if not (lo <= rng[0] < rng[1] <= hi):
+            raise ValueError(f"range {rng} is empty or outside the shared range ({lo}, {hi})")
+        lo, hi = rng
     pa = np.polyint(np.polyfit(da, np.log(ra), 3))
     pt = np.polyint(np.polyfit(dt, np.log(rt), 3))
     int_a = np.polyval(pa, hi) - np.polyval(pa, lo)
@@ -154,12 +179,13 @@ def bd_tables(dataset: str = "kodak") -> list[BDRow]:
     """Compute the M2 report's BD-rate tables from the per-image CSVs.
 
     Reads results/<dataset>/*.csv, averages bpp and quality over images per model_id,
-    and groups model_ids into curves: "jpeg", "bmshj2018", "w32_B", "w64_T", ...
-    Then compares, for both PSNR and MS-SSIM dB: every curve against "jpeg", and
-    w32_X and w64_X against w128_X at the same reading X.
+    and groups model_ids into curves: "jpeg", "bmshj2018", "w32_B", "t64_T", ...
+    Then compares, for both PSNR and MS-SSIM dB: every curve against "jpeg", and each
+    variant against its group's anchor (ANCHORS) at the same reading: w32_X, w64_X and
+    w96_X against w128_X; w64m48_X, w64m192_X and t64_X against w64_X.
 
     Args:
-        dataset: Name of the results folder, e.g. "kodak".
+        dataset: Name of the results folder, e.g. "kodak" or "tecnick".
 
     Returns:
         One BDRow per (anchor, test, metric), with the quality range it covers.
@@ -172,9 +198,9 @@ def bd_tables(dataset: str = "kodak") -> list[BDRow]:
     if "jpeg" in curves:
         pairs += [("jpeg", name) for name in curves if name != "jpeg"]
     for name in curves:
-        width, _, reading = name.partition("_")
-        anchor = f"w128_{reading}"
-        if width in ("w32", "w64") and anchor in curves:
+        variant, _, reading = name.partition("_")
+        anchor = f"{ANCHORS[variant]}_{reading}" if variant in ANCHORS else None
+        if anchor in curves:
             pairs.append((anchor, name))
     rows: list[BDRow] = []
     for metric in METRICS:
