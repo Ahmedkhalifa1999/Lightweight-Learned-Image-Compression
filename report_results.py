@@ -496,8 +496,9 @@ QUALITATIVE_VARIANTS = ("w32", "w64", "t64", "w96", "w128")
 # Failure cases: figure stem -> (image, (top, left) of the crop, caption). The target rate is
 # set in qualitative(). Check the crops visually when the checkpoints are in.
 FAILURE_CASES = {
-    # W32 at its highest lambda: its quality saturates (29.1 dB on Kodak), so at the same
-    # rate the wider models and even JPEG keep detail that W32 loses.
+    # W32 at its highest lambda, where its quality saturates (29.1 dB on Kodak). The other
+    # methods are at their nearest operating point, not at the same rate (on kodim01 the wider
+    # models' nearest points use more bits than W32's), so each panel title gives its rate.
     "failure_w32_top_rate": ("kodim01", (150, 280),
                              "W32 at its highest rate; the other methods at the nearest rate"),
     # Low rate on fine texture: the learned codecs smooth it away, JPEG blocks it.
