@@ -30,8 +30,8 @@ import numpy as np
 import common
 
 METRICS: tuple[str, ...] = ("psnr", "msssim_db")
-# Comparison group -> (anchor, its variants, the anchor among them). plots.py draws one figure
-# per group.
+# Comparison group -> (anchor, the group's variants, anchor included). plots.py draws one
+# figure per group.
 GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
     "width": ("w128", ("w32", "w64", "w96", "w128")),
     "ablation": ("w64", ("w64", "w64m48", "w64m192", "t64")),
