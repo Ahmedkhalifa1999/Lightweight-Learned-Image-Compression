@@ -21,6 +21,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import common  # noqa: E402
+import bdrate  # noqa: E402
 import evaluate as ev  # noqa: E402
 import report_results as rr  # noqa: E402
 import train  # noqa: E402
@@ -220,6 +221,83 @@ class EvaluateTest(unittest.TestCase):
         ckpt = self._checkpoint()
         with self.assertRaises(ValueError):
             ev.evaluate([ckpt, ckpt], "toy")
+
+
+class BDRateTest(unittest.TestCase):
+    # Bit-rate factor of each variant's synthetic curve against w128's (same quality).
+    SCALE = {"w128": 1.0, "w96": 1.05, "w64": 1.1, "t64": 1.12, "w64m192": 1.15,
+             "w64m48": 1.2, "w32": 1.3}
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.results = Path(tmp.name)
+        patch = mock.patch.object(common, "RESULTS_DIR", self.results)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _write(self, model_id: str, legacy: bool = False, **fields) -> None:
+        """One CSV with one image. legacy=True leaves out the variant column, as in CSVs
+        written before the variants existed."""
+        columns = [c for c in common.CSV_COLUMNS if not (legacy and c == "variant")]
+        row = {"image": "img", "model_id": model_id, "num_bytes": 1, **fields}
+        path = self.results / "toy" / f"{model_id}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", newline="") as fp:
+            writer = csv.DictWriter(fp, fieldnames=columns, restval="")
+            writer.writeheader()
+            writer.writerow({k: row.get(k, "") for k in columns})
+
+    def _curve(self, scale: float, **fields) -> None:
+        for i, lmbda in enumerate(common.LAMBDAS):
+            self._write(f"{fields.get('variant') or 'x'}_{lmbda}_{fields.get('reading', '')}"
+                        f"{fields.get('quality', '')}", lmbda=lmbda,
+                        bpp=scale * 0.1 * 2 ** i, psnr=28 + 2 * i, msssim_db=10 + i, **fields)
+
+    def test_curve_names(self) -> None:
+        ours = {"family": "ours", "model_id": "m", "reading": "T"}
+        for variant, (n, _, _) in common.VARIANTS.items():
+            self.assertEqual(bdrate._curve_name({**ours, "variant": variant, "width": str(n)}),
+                             f"{variant}_T")
+        # w64m48, w64m192 and t64 all have width 64 but keep their own curves.
+        self.assertEqual(len({bdrate._curve_name({**ours, "variant": v, "width": "64"})
+                              for v in ("w64", "w64m48", "w64m192", "t64")}), 4)
+        # A row without a variant (old CSVs) is named after its width.
+        self.assertEqual(bdrate._curve_name({**ours, "width": "64"}), "w64_T")
+        self.assertEqual(bdrate._curve_name({**ours, "width": "128", "reading": "B"}), "w128_B")
+        self.assertEqual(bdrate._curve_name({"family": "jpeg", "model_id": "jpeg_q5"}), "jpeg")
+        self.assertEqual(bdrate._curve_name({"family": "pretrained", "model_id": "q1"}), "bmshj2018")
+
+    def test_bd_anchors(self) -> None:
+        for variant, scale in self.SCALE.items():
+            for reading in ("B", "T"):
+                width = common.VARIANTS[variant].N
+                if variant == "w128" and reading == "B":  # an old CSV, without variant
+                    self._curve(scale, legacy=True, family="ours", width=width, reading=reading)
+                else:
+                    self._curve(scale, family="ours", variant=variant, width=width, reading=reading)
+        self._curve(2.0, family="jpeg", quality=0)
+        curves = bdrate.load_curves("toy")
+        self.assertEqual(set(curves), {"jpeg"} | {f"{v}_{r}" for v in self.SCALE for r in "BT"})
+        rows = bdrate.bd_tables("toy")
+        pairs = {(r["anchor"], r["test"]) for r in rows if r["metric"] == "psnr"}
+        expected = {("jpeg", c) for c in curves if c != "jpeg"}
+        for r in "BT":
+            expected |= {(f"w128_{r}", f"{v}_{r}") for v in ("w32", "w64", "w96")}
+            expected |= {(f"w64_{r}", f"{v}_{r}") for v in ("w64m48", "w64m192", "t64")}
+        self.assertEqual(pairs, expected)
+        self.assertEqual(len(rows), 2 * len(expected))  # PSNR and MS-SSIM dB
+        values = {(r["anchor"], r["test"], r["metric"]): r["bd_rate"] for r in rows}
+        for v, anchor in bdrate.ANCHORS.items():
+            want = 100 * (self.SCALE[v] / self.SCALE[anchor] - 1)
+            self.assertAlmostEqual(values[f"{anchor}_T", f"{v}_T", "psnr"], want, places=6)
+        self.assertAlmostEqual(values["w128_B", "w32_B", "msssim_db"], 30.0, places=6)
+
+    def test_bd_rate_fixed_range(self) -> None:
+        r, d = [0.1, 0.2, 0.4, 0.8], [28.0, 30.0, 32.0, 34.0]
+        self.assertAlmostEqual(bdrate.bd_rate(r, d, [0.9 * x for x in r], d, rng=(29, 31)), -10.0)
+        with self.assertRaises(ValueError):
+            bdrate.bd_rate(r, d, r, [x + 3 for x in d], rng=(28, 34))  # beyond the shared range
 
 
 class VariantTest(unittest.TestCase):
