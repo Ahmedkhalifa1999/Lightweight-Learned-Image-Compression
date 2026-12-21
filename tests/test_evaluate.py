@@ -133,6 +133,44 @@ class EvaluateTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     ev._decode_learned(model, data[:-1])
 
+    def test_decoding_is_bit_exact(self) -> None:
+        # _decode_learned (bucketize indexes) gives the same pixels as ScaleHyperprior.decompress().
+        img = self.images["img_a"]
+        for variant in ("w32", "t64"):
+            with self.subTest(variant=variant):
+                model, _ = common.load_model(self._checkpoint(variant))
+                data = ev._encode_learned(model, img)
+                h, w, ny, nz = ev.HEADER.unpack_from(data)
+                y_str, z_str = data[ev.HEADER.size:ev.HEADER.size + ny], data[ev.HEADER.size + ny:]
+                left, right, top, bottom = ev._padding(h, w)
+                z_shape = ((h + top + bottom) // ev.PAD_MULTIPLE, (w + left + right) // ev.PAD_MULTIPLE)
+                with torch.inference_mode():
+                    x_hat = model.decompress([[y_str], [z_str]], z_shape)["x_hat"]
+                ref = x_hat[0, :, top:top + h, left:left + w].clamp(0, 1).mul(255).round()
+                ref = ref.to(torch.uint8).permute(1, 2, 0).numpy()
+                np.testing.assert_array_equal(ev._decode_learned(model, data), ref)
+
+    def test_bucketize_indexes(self) -> None:
+        model = common.build_model("w64")
+        model.update(force=True)  # fills the scale table
+        gc = model.gaussian_conditional
+        table = gc.scale_table
+        g = torch.Generator().manual_seed(0)
+        random = torch.exp(torch.empty(2, 96, 12, 17).uniform_(-6, 7, generator=g))
+        special = torch.cat([
+            torch.tensor([-1.0, 0.0, 1e-6, float(table[0]) / 2]),  # below the lower bound
+            table, torch.nextafter(table, torch.full_like(table, math.inf)),  # at and just above entries
+            torch.nextafter(table, torch.zeros_like(table)),                   # just below entries
+            table[-1] * torch.tensor([1.5, 10.0, 1e6]),         # above the largest entry
+        ])
+        for scales in (random, special):
+            expected = gc.build_indexes(scales)
+            got = ev._build_indexes(gc, scales)
+            self.assertEqual(got.dtype, expected.dtype)
+            self.assertTrue(torch.equal(got, expected))
+        self.assertEqual(int(ev._build_indexes(gc, special).min()), 0)
+        self.assertEqual(int(ev._build_indexes(gc, special).max()), len(table) - 1)
+
     def test_tapered_checkpoint_reloads(self) -> None:
         path = self._checkpoint("t64")
         saved = torch.load(path, map_location="cpu", weights_only=True)

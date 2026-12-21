@@ -11,7 +11,9 @@ JPEG (M1): Pillow, quality 5-95 step 5, subsampling=2 (4:2:0), optimize=False;
            bytes = the whole file including headers.
 Learned:   CPU only. Pad to a multiple of 64 with zeros, split evenly on both sides.
            Bytes = a small header (H, W, string lengths) + the y and z strings.
-           Decode, remove padding, clamp, round to uint8.
+           Decode, remove padding, clamp, round to uint8. Decoding is ScaleHyperprior.decompress()
+           with a faster build of the entropy-model indexes (see _build_indexes()); the
+           decoded images are bit-exact with CompressAI's.
 Metrics (M1): bpp = 8 * bytes / (H * W) of the original image.
               PSNR on 8-bit RGB. MS-SSIM on RGB (pytorch_msssim, data_range=255),
               reported as -10 * log10(1 - MS-SSIM).
@@ -33,6 +35,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 import torch.nn.functional as F
+from compressai.entropy_models import GaussianConditional
 from compressai.models import ScaleHyperprior
 from PIL import Image
 from pytorch_msssim import ms_ssim
@@ -109,6 +112,27 @@ def _encode_learned(model: ScaleHyperprior, img: Uint8Image) -> bytes:
     return HEADER.pack(h, w, len(y_str), len(z_str)) + y_str + z_str
 
 
+def _build_indexes(gc: GaussianConditional, scales: torch.Tensor) -> torch.Tensor:
+    """Same result as gc.build_indexes(scales), in one pass instead of len(scale_table) - 1.
+
+    CompressAI starts every index at len(scale_table) - 1 and subtracts 1 for each table
+    entry s (except the last) with scale <= s; that leaves the number of entries s < scale,
+    which is what bucketize (right=False) returns for the sorted table.
+    """
+    scales = gc.lower_bound_scale(scales)
+    return torch.bucketize(scales, gc.scale_table[:-1]).int()
+
+
+def _decompress(model: ScaleHyperprior, strings: list[list[bytes]],
+                shape: tuple[int, int]) -> torch.Tensor:
+    """ScaleHyperprior.decompress() with _build_indexes(): the same x_hat, (1, 3, H, W)."""
+    gc = model.gaussian_conditional
+    z_hat = model.entropy_bottleneck.decompress(strings[1], shape)
+    indexes = _build_indexes(gc, model.h_s(z_hat))
+    y_hat = gc.decompress(strings[0], indexes, z_hat.dtype)
+    return model.g_s(y_hat).clamp_(0, 1)
+
+
 @torch.inference_mode()
 def _decode_learned(model: ScaleHyperprior, data: bytes) -> Uint8Image:
     """Inverse of _encode_learned: bitstream -> (H, W, 3) uint8 RGB."""
@@ -120,7 +144,7 @@ def _decode_learned(model: ScaleHyperprior, data: bytes) -> Uint8Image:
     left, right, top, bottom = _padding(h, w)
     # z has the padded size divided by the total downsampling.
     z_shape = ((h + top + bottom) // PAD_MULTIPLE, (w + left + right) // PAD_MULTIPLE)
-    x_hat = model.decompress([[y_str], [z_str]], z_shape)["x_hat"]
+    x_hat = _decompress(model, [[y_str], [z_str]], z_shape)
     x_hat = x_hat[0, :, top:top + h, left:left + w].clamp(0, 1)
     return x_hat.mul(255).round().to(torch.uint8).permute(1, 2, 0).contiguous().numpy()
 
