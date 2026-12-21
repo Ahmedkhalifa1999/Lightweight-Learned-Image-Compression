@@ -3,20 +3,25 @@
     python report_results.py --results-dir ../results --data-dir .. --refs ../compressai/results/image/kodak
 
 Reads <results-dir>/runs/<run>/ (log.csv and the *_weights.pth.tar files) and the per-image
-CSVs in <results-dir>/kodak/ (from evaluate.py), and writes into <results-dir>/:
+CSVs in <results-dir>/kodak/ and <results-dir>/tecnick/ (from evaluate.py), and writes into
+<results-dir>/:
 
     training_summary.csv   per run of every variant: iterations and training hours at B and T,
                            r_w and its drift within the variant, LR halvings, convergence,
                            validation numbers at T, GPU clock (one row per run)
-    rd_points_kodak.csv    each model's Kodak averages (bpp, PSNR, MS-SSIM dB)
-    bdrate_kodak.csv       bdrate.bd_tables() with the quality range of each BD-rate
+    rd_points_<dataset>.csv  each model's averages (bpp, PSNR, MS-SSIM dB), Kodak and Tecnick
+    bdrate_<dataset>.csv   bdrate.bd_tables() with the quality range of each BD-rate
     complexity.csv         per variant: parameters, encoder/decoder kMAC/pixel (Kodak size)
+    bdrate_vs_kmac_<dataset>_<metric>.csv  per variant at T: BD-rate against one anchor over
+                           one quality range, and decoder kMAC/pixel (see tradeoff())
     decode_time.csv        per model: CPU decode time per Kodak image, entropy-estimated vs
                            real bpp
     reference_check.csv    our JPEG and pretrained curves against CompressAI's published
                            results, and BD-rates against the Balle and ELIC papers
+    qualitative.csv        bpp and quality of every crop in the qualitative figures
     figures/training_curves.pdf (width sweep), figures/training_curves_ablation.pdf,
-    figures/kodak_psnr_T_context.pdf, figures/qualitative_*.png
+    figures/kodak_psnr_T_context.pdf, figures/qualitative_*.png,
+    figures/bdrate_vs_kmac_<dataset>_<metric>.pdf
 
 Sections can be run alone with --only (e.g. --only complexity decode).
 
@@ -25,9 +30,9 @@ input pixel is multiplied into a k x k x C_out kernel), and GDN/IGDN as a 1 x 1 
 (C x C per pixel); activations, entropy coding and additions are not counted. kMAC/pixel =
 MACs / (H x W) of the input image, for a 768 x 512 Kodak image.
 
-Decode time: CPU at 1 and 4 threads (see decode_time() for why not torch's default), entropy
+Decode time: CPU at 4 threads (see decode_time() for why not torch's default), entropy
 decoding included (the bytes -> image path of evaluate.py). As in ELIC, the first 6 Kodak images are warm-up and the remaining 18
-are averaged. B and T models of a width have the same architecture, so only T is timed.
+are averaged. B and T models of a variant have the same architecture, so only T is timed.
 """
 from __future__ import annotations
 
@@ -45,17 +50,17 @@ from compressai.layers import GDN
 from PIL import Image
 
 import common
-from common import LAMBDAS, VARIANTS, WIDTHS, build_model, run_name
+from common import LAMBDAS, VARIANTS, build_model, run_name
+from plots import COLORS, LABELS, MARKERS
 from train import LR
 
-SECTIONS = ("training", "rd", "complexity", "decode", "reference", "qualitative", "curves")
+SECTIONS = ("training", "rd", "complexity", "tradeoff", "decode", "reference", "qualitative",
+            "curves")
+DATASETS = ("kodak", "tecnick")
 WARMUP_IMAGES = 6
 KODAK_HW = (512, 768)
-# One color per variant, the same in every figure. W32, W64 and W128 keep plots.py's colors.
-COLORS = {"w32": "tab:blue", "w64": "tab:orange", "w96": "tab:pink", "w128": "tab:green",
-          "w64m48": "tab:red", "w64m192": "tab:purple", "t64": "tab:cyan"}
-LABELS = {"w32": "W32", "w64": "W64", "w96": "W96", "w128": "W128",
-          "w64m48": "W64-M48", "w64m192": "W64-M192", "t64": "T64"}
+# Width sweep, the curves of the context plot.
+WIDTH_SWEEP = ("w32", "w64", "w96", "w128")
 # Training-curve figures: (file stem, title, variants). W64 is in both, as the ablation's base.
 TRAINING_FIGURES = (("training_curves", "Width sweep", ("w32", "w64", "w96", "w128")),
                     ("training_curves_ablation", "Ablation around W64",
@@ -152,11 +157,18 @@ def training_summary(res: Path) -> list[dict]:
 
 # --- RD points and BD-rates --------------------------------------------------------------
 def rd_tables(res: Path) -> None:
+    """rd_points_<dataset>.csv and bdrate_<dataset>.csv for Kodak and Tecnick. A dataset
+    without per-image CSVs yet is skipped."""
     import bdrate
-    curves = bdrate.load_curves("kodak")
-    _write(res / "rd_points_kodak.csv",
-           [{"curve": name, **p} for name, pts in curves.items() for p in pts])
-    _write(res / "bdrate_kodak.csv", bdrate.bd_tables("kodak"))
+    for dataset in DATASETS:
+        try:
+            curves = bdrate.load_curves(dataset)
+        except FileNotFoundError as e:
+            print(f"  skipped {dataset}: {e}")
+            continue
+        _write(res / f"rd_points_{dataset}.csv",
+               [{"curve": name, **p} for name, pts in curves.items() for p in pts])
+        _write(res / f"bdrate_{dataset}.csv", bdrate.bd_tables(dataset))
 
 
 # --- complexity --------------------------------------------------------------------------
@@ -213,30 +225,117 @@ def complexity(res: Path) -> list[dict]:
     return rows
 
 
+# --- BD-rate against decoder complexity --------------------------------------------------
+TRADEOFF_ANCHOR = "jpeg"
+METRIC_NAMES = {"psnr": "PSNR", "msssim_db": "MS-SSIM"}
+
+
+def tradeoff(res: Path, dataset: str = "kodak", metric: str = "psnr",
+             anchor: str = TRADEOFF_ANCHOR) -> list[dict]:
+    """BD-rate against decoder kMAC/pixel, one point per variant at T, as in Yang et al. (2023).
+
+    Every BD-rate is against the same anchor curve and averaged over the same quality range:
+    the range shared by the anchor and all the variants' T curves, stated on the plot. The
+    BD-rates of bdrate_<dataset>.csv each cover their own pair's overlap (W32 stops at
+    29.1 dB on Kodak), so they cannot be compared with each other as they are. kMAC/pixel is
+    complexity.csv's kmac_per_px_decoder (g_s + h_s). Variants without a T curve are left out.
+
+    Writes bdrate_vs_kmac_<dataset>_<metric>.csv and figures/bdrate_vs_kmac_<dataset>_<metric>.pdf.
+
+    Raises:
+        FileNotFoundError: complexity.csv or results/<dataset>/ is missing.
+        ValueError: The anchor has no curve, or the curves share no quality range.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.ticker
+    import bdrate
+    path = res / "complexity.csv"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} is missing: run the complexity section first")
+    with open(path, newline="") as fp:
+        kmac = {r["variant"]: float(r["kmac_per_px_decoder"]) for r in csv.DictReader(fp)}
+    curves = bdrate.load_curves(dataset)
+    if anchor not in curves:
+        raise ValueError(f"no {anchor!r} curve in results/{dataset}/")
+    variants = [v for v in VARIANTS if f"{v}_T" in curves and v in kmac]
+    if not variants:
+        print(f"  skipped {dataset} {metric}: no variant has a T curve")
+        return []
+    shared = [curves[anchor]] + [curves[f"{v}_T"] for v in variants]
+    lo = max(min(p[metric] for p in pts) for pts in shared)
+    hi = min(max(p[metric] for p in pts) for pts in shared)
+    if not hi > lo:
+        raise ValueError(f"the {anchor} and T curves share no {metric} range ({lo:.2f} > {hi:.2f})")
+    a = curves[anchor]
+    rows = []
+    for v in variants:
+        t = curves[f"{v}_T"]
+        value = bdrate.bd_rate([p["bpp"] for p in a], [p[metric] for p in a],
+                               [p["bpp"] for p in t], [p[metric] for p in t], rng=(lo, hi))
+        rows.append({"variant": v, "reading": "T", "kmac_per_px_decoder": kmac[v],
+                     "anchor": anchor, "metric": metric, "bd_rate": round(value, 2),
+                     "range_lo": round(lo, 3), "range_hi": round(hi, 3)})
+    stem = f"bdrate_vs_kmac_{dataset}_{metric}"
+    _write(res / f"{stem}.csv", rows)
+
+    anchor_label = {"jpeg": "JPEG 4:2:0", "bmshj2018": "bmshj2018 (pretrained)"}.get(
+        anchor, LABELS.get(anchor.partition("_")[0], anchor))
+    fig, ax = plt.subplots(figsize=(5, 4))
+    for r in rows:
+        v = r["variant"]
+        ax.plot(r["kmac_per_px_decoder"], r["bd_rate"], linestyle="", marker=MARKERS[v],
+                color=COLORS[v], markersize=7, label=LABELS[v])
+    ax.set_xscale("log")
+    ax.set_xticks([2, 5, 10, 20, 50])
+    ax.xaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+    ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.set_xlabel("decoder kMAC/pixel (g_s + h_s)")
+    ax.set_ylabel(f"BD-rate vs {anchor_label} [%]")
+    ax.set_title(f"{dataset}, reading T; anchor {anchor_label}\n{METRIC_NAMES[metric]} range "
+                 f"{lo:.2f}-{hi:.2f} dB for every point", fontsize=9)
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize="small")
+    fig.tight_layout()
+    out = res / "figures" / f"{stem}.pdf"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out)
+    fig.savefig(out.with_suffix(".png"), dpi=150)
+    plt.close(fig)
+    print(f"wrote {out}")
+    return rows
+
+
 # --- decode time and entropy estimate ----------------------------------------------------
-TIMING_THREADS = (1, 4)
+TIMING_THREADS = 4
 
 
-def decode_time(res: Path, thread_counts: tuple[int, ...] = TIMING_THREADS) -> list[dict]:
-    """Encode/decode time per Kodak image at fixed CPU thread counts (one row per model and count).
+def decode_time(res: Path, threads: int = TIMING_THREADS) -> list[dict]:
+    """Encode/decode time per Kodak image at a fixed CPU thread count (one row per model).
 
-    The thread count is fixed, and kept within the laptop's 6 P-cores (Core Ultra 7 255H:
-    6 P + 8 E + 2 LP-E cores, 16 vCPUs under WSL). torch's default, one thread per vCPU,
-    oversubscribes the machine: whenever another process runs, one thread is descheduled and
-    the rest spin at every barrier, which hits CompressAI's many small entropy-model operations
-    (GaussianConditional.build_indexes: 63 passes over the scale tensor) hardest. W128 decode
-    measured 1040 ms at 16 threads vs 180-198 ms at 6-14; beyond 6 threads the E-cores add
-    little (198 -> 180 ms).
+    Times the T checkpoints of every variant and the pretrained models; checkpoints not
+    downloaded yet are skipped. The thread count is fixed, and kept within the laptop's
+    6 P-cores (Core Ultra 7 255H: 6 P + 8 E + 2 LP-E cores, 16 vCPUs under WSL). torch's
+    default, one thread per vCPU, oversubscribes the machine: whenever another process runs,
+    one thread is descheduled and the rest spin at every barrier, which hits CompressAI's many
+    small entropy-model operations hardest. W128 decode measured 1040 ms at 16 threads vs
+    180-198 ms at 6-14 (before evaluate.py replaced GaussianConditional.build_indexes, 63
+    passes over the scale tensor, with one bucketize).
     """
     import evaluate as ev
     images = ev._load_images("kodak")
-    specs = [str(res / "runs" / run_name(f"w{w}", l) / "T_weights.pth.tar") for w in WIDTHS for l in LAMBDAS]
+    specs = [res / "runs" / run_name(v, l) / "T_weights.pth.tar" for v in VARIANTS for l in LAMBDAS]
+    missing = [p.parent.name for p in specs if not p.exists()]
+    specs = [str(p) for p in specs if p.exists()]
     specs += [f"bmshj2018-q{q}" for q in range(1, len(LAMBDAS) + 1)]
+    if missing:
+        print(f"  skipped (no T_weights.pth.tar): {', '.join(missing)}")
     cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")),
                platform.processor())
+    torch.set_num_threads(threads)
     rows = []
-    for threads, spec in ((n, s) for n in thread_counts for s in specs):
-        torch.set_num_threads(threads)
+    for spec in specs:
         model, info = common.load_model(spec)
         dec, enc, est, real = [], [], [], []
         for i, (_, img) in enumerate(images):
@@ -256,7 +355,9 @@ def decode_time(res: Path, thread_counts: tuple[int, ...] = TIMING_THREADS) -> l
                 enc.append(t1 - t0)
                 dec.append(t2 - t1)
         rows.append({
-            "model_id": info["model_id"], "width": info["width"] or 128, "lmbda": info["lmbda"],
+            # The pretrained models have W128's architecture.
+            "model_id": info["model_id"], "variant": info["variant"] or "w128",
+            "lmbda": info["lmbda"],
             "decode_ms": round(1e3 * np.mean(dec), 1), "decode_ms_std": round(1e3 * np.std(dec), 1),
             "encode_ms": round(1e3 * np.mean(enc), 1),
             "bpp_real": round(np.mean(real), 4), "bpp_entropy_estimate": round(np.mean(est), 4),
@@ -317,7 +418,8 @@ def reference_check(res: Path, refs: Path) -> list[dict]:
              ("Balle et al. 2018 paper", "paper-bmshj2018-hyperprior.json", "w128_T"),
              ("ELIC paper (He et al. 2022)", "paper-elic2022_mse.json", "w128_T"),
              ("ELIC paper (He et al. 2022)", "paper-elic2022_mse.json", "bmshj2018")]
-    pairs += [("ELIC paper (He et al. 2022)", "paper-elic2022_mse.json", f"w{w}_T") for w in (32, 64)]
+    pairs += [("ELIC paper (He et al. 2022)", "paper-elic2022_mse.json", f"{v}_T")
+              for v in VARIANTS if v != "w128"]
     for label, f, test in pairs:
         if test not in curves:
             continue
@@ -359,10 +461,12 @@ def context_plot(res: Path, refs: Path) -> None:
     p = curves["jpeg"]
     ax.plot([q["bpp"] for q in p], [q["psnr"] for q in p], color="black", marker=".", linestyle="--",
             linewidth=1.2, label="JPEG 4:2:0")
-    for w in WIDTHS:
-        p = curves[f"w{w}_T"]
-        ax.plot([q["bpp"] for q in p], [q["psnr"] for q in p], color=COLORS[f"w{w}"], marker="o",
-                markersize=4, linewidth=1.2, label=f"W{w} (T)")
+    for v in WIDTH_SWEEP:
+        if f"{v}_T" not in curves:
+            continue
+        p = curves[f"{v}_T"]
+        ax.plot([q["bpp"] for q in p], [q["psnr"] for q in p], color=COLORS[v], marker=MARKERS[v],
+                markersize=4, linewidth=1.2, label=f"{LABELS[v]} (T)")
     ax.set_xlim(0, 0.8)
     ax.set_ylim(23.5, 37)
     ax.set_xlabel("bpp")
@@ -387,9 +491,24 @@ QUALITATIVE = {  # image -> (top, left) of a 192 x 192 crop
 }
 CROP = 192
 TARGET_BPP = 0.33  # per method, the operating point nearest this rate is shown (JPEG's q10)
+# Variants shown, in panel order: the width sweep, with the tapered decoder next to W64.
+QUALITATIVE_VARIANTS = ("w32", "w64", "t64", "w96", "w128")
+# Failure cases: figure stem -> (image, (top, left) of the crop, caption). The target rate is
+# set in qualitative(). Check the crops visually when the checkpoints are in.
+FAILURE_CASES = {
+    # W32 at its highest lambda: its quality saturates (29.1 dB on Kodak), so at the same
+    # rate the wider models and even JPEG keep detail that W32 loses.
+    "failure_w32_top_rate": ("kodim01", (150, 280),
+                             "W32 at its highest rate; the other methods at the nearest rate"),
+    # Low rate on fine texture: the learned codecs smooth it away, JPEG blocks it.
+    "failure_texture": ("kodim13", (250, 100), "Fine texture at a low rate"),
+}
+TEXTURE_BPP = 0.15
 
 
 def qualitative(res: Path) -> None:
+    """Crops of each method at the rate nearest a target, one figure per image of QUALITATIVE
+    and per FAILURE_CASES entry. Variants whose T checkpoints are missing are left out."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -398,39 +517,62 @@ def qualitative(res: Path) -> None:
     out_dir = res / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)
     methods: list[tuple[str, list[str]]] = [("JPEG", [f"jpeg_q{q}" for q in common.JPEG_QUALITIES])]
-    methods += [(f"W{w} (T)", [str(res / "runs" / run_name(f"w{w}", l) / "T_weights.pth.tar") for l in LAMBDAS])
-                for w in WIDTHS]
+    for v in QUALITATIVE_VARIANTS:
+        specs = [res / "runs" / run_name(v, l) / "T_weights.pth.tar" for l in LAMBDAS]
+        if all(p.exists() for p in specs):
+            methods.append((f"{LABELS[v]} (T)", [str(p) for p in specs]))
+        else:
+            print(f"  qualitative: {LABELS[v]} left out (T checkpoints missing)")
     methods.append(("bmshj2018", [f"bmshj2018-q{q}" for q in range(1, 5)]))
     models = {}
+
+    def code(spec: str, img: np.ndarray) -> tuple[float, np.ndarray]:
+        """(bpp, reconstruction) of img with spec, through the real bitstream."""
+        if spec.startswith("jpeg_q"):
+            data, rec = ev._jpeg_roundtrip(img, int(spec.removeprefix("jpeg_q")))
+        else:
+            if spec not in models:
+                models[spec] = common.load_model(spec)[0]
+            data = ev._encode_learned(models[spec], img)
+            rec = ev._decode_learned(models[spec], data)
+        return 8 * len(data) / (img.shape[0] * img.shape[1]), rec
+
+    # figure stem -> (image, crop, target bpp, caption)
+    figures = {f"qualitative_{name}": (name, crop, TARGET_BPP, "")
+               for name, crop in QUALITATIVE.items()}
+    name, crop, caption = FAILURE_CASES["failure_w32_top_rate"]
+    w32_top = res / "runs" / run_name("w32", max(LAMBDAS)) / "T_weights.pth.tar"
+    if w32_top.exists():
+        figures[f"qualitative_failure_w32_top_rate_{name}"] = (
+            name, crop, code(str(w32_top), images[name])[0], caption)
+    name, crop, caption = FAILURE_CASES["failure_texture"]
+    figures[f"qualitative_failure_texture_{name}"] = (name, crop, TEXTURE_BPP, caption)
+
     rows = []
-    for name, (top, left) in QUALITATIVE.items():
+    for stem, (name, (top, left), target, caption) in figures.items():
         img = images[name]
         panels = [("Original", img, "")]
         for label, specs in methods:
             best = None
             for spec in specs:
-                if spec.startswith("jpeg_q"):
-                    data, rec = ev._jpeg_roundtrip(img, int(spec.removeprefix("jpeg_q")))
-                else:
-                    if spec not in models:
-                        models[spec] = common.load_model(spec)[0]
-                    data = ev._encode_learned(models[spec], img)
-                    rec = ev._decode_learned(models[spec], data)
-                bpp = 8 * len(data) / (img.shape[0] * img.shape[1])
-                if best is None or abs(bpp - TARGET_BPP) < abs(best[0] - TARGET_BPP):
+                bpp, rec = code(spec, img)
+                if best is None or abs(bpp - target) < abs(best[0] - target):
                     best = (bpp, rec, spec)
             bpp, rec, spec = best
             psnr, msssim_db = ev._metrics(img, rec)
             panels.append((label, rec, f"{bpp:.3f} bpp, {psnr:.2f} dB"))
-            rows.append({"image": name, "method": label, "model": Path(spec).parent.name or spec,
+            rows.append({"figure": stem, "image": name, "method": label,
+                         "model": Path(spec).parent.name or spec, "target_bpp": round(target, 4),
                          "bpp": round(bpp, 4), "psnr": round(psnr, 2), "msssim_db": round(msssim_db, 2)})
-        fig, axes = plt.subplots(1, len(panels), figsize=(2.2 * len(panels), 2.75))
+        fig, axes = plt.subplots(1, len(panels), figsize=(2.2 * len(panels), 2.75 + 0.25 * bool(caption)))
         for ax, (label, im, sub) in zip(axes, panels):
             ax.imshow(im[top:top + CROP, left:left + CROP], interpolation="nearest")
             ax.set_title(label + ("\n" + sub if sub else "\n"), fontsize=8)
             ax.axis("off")
+        if caption:
+            fig.suptitle(f"{caption} ({name}, target {target:.3f} bpp)", fontsize=9)
         fig.tight_layout()
-        path = out_dir / f"qualitative_{name}.png"
+        path = out_dir / f"{stem}.png"
         fig.savefig(path, dpi=200)
         fig.savefig(path.with_suffix(".pdf"))
         plt.close(fig)
@@ -506,6 +648,13 @@ def main() -> None:
         rd_tables(res)
     if "complexity" in args.only:
         complexity(res)
+    if "tradeoff" in args.only:
+        for dataset in DATASETS:
+            if not any((res / dataset).glob("*.csv")):
+                print(f"  tradeoff: skipped {dataset} (no per-image CSVs)")
+                continue
+            for metric in ("psnr", "msssim_db"):
+                tradeoff(res, dataset, metric)
     if "reference" in args.only and args.refs:
         reference_check(res, args.refs)
         context_plot(res, args.refs)
