@@ -503,7 +503,10 @@ FAILURE_CASES = {
     # Low rate on fine texture: the learned codecs smooth it away, JPEG blocks it.
     "failure_texture": ("kodim13", (250, 100), "Fine texture at a low rate"),
 }
-TEXTURE_BPP = 0.15
+# Target of the texture case. On kodim13 the learned codecs' lowest operating points are
+# 0.23-0.25 bpp and JPEG cannot go below 0.29 bpp (quality 5), so 0.25 bpp shows every method
+# at its lowest rate. A target near 0.3 would move W32 to its second point (0.32 bpp).
+TEXTURE_BPP = 0.25
 
 
 def qualitative(res: Path) -> None:
