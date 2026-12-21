@@ -80,8 +80,8 @@ class EvaluateTest(unittest.TestCase):
             csv_rows = self._read_csv(f"jpeg_q{q}")
             self.assertEqual([r["image"] for r in csv_rows], sorted(self.images))
             for r in csv_rows:
-                self.assertEqual((r["family"], r["quality"], r["width"], r["lmbda"], r["reading"]),
-                                 ("jpeg", str(q), "", "", ""))
+                self.assertEqual((r["family"], r["variant"], r["quality"], r["width"], r["lmbda"],
+                                  r["reading"]), ("jpeg", "", str(q), "", "", ""))
         # Bytes are the whole JPEG file, and bpp uses the original image size.
         img = self.images["img_a"]
         data, _ = ev._jpeg_roundtrip(img, 50)
@@ -100,10 +100,11 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(len(rows), len(self.images))
         csv_rows = self._read_csv("w32_l0.0035_B")
         self.assertEqual(len(csv_rows), len(self.images))
+        self.assertEqual({r["variant"] for r in csv_rows}, {"w32"})
         for r in rows:
-            self.assertEqual((r["model_id"], r["family"], r["width"], r["lmbda"],
+            self.assertEqual((r["model_id"], r["family"], r["variant"], r["width"], r["lmbda"],
                               r["quality"], r["reading"]),
-                             ("w32_l0.0035_B", "ours", 32, 0.0035, None, "B"))
+                             ("w32_l0.0035_B", "ours", "w32", 32, 0.0035, None, "B"))
             h, w = self.images[r["image"]].shape[:2]
             self.assertAlmostEqual(r["bpp"], 8 * r["num_bytes"] / (h * w))
             self.assertGreater(r["num_bytes"], ev.HEADER.size)

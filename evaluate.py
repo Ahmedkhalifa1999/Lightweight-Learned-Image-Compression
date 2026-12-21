@@ -154,7 +154,7 @@ def _evaluate_jpeg(images: list[tuple[str, Uint8Image]], out_dir: Path) -> list[
         for name, img in images:
             data, rec = _jpeg_roundtrip(img, q)
             rows.append(_row(name, img, data, rec, model_id=model_id, family="jpeg",
-                             width=None, lmbda=None, quality=q, reading=None))
+                             variant=None, width=None, lmbda=None, quality=q, reading=None))
         _write_csv(out_dir / f"{model_id}.csv", rows)
         print(f"{model_id}: bpp {np.mean([r['bpp'] for r in rows]):.4f} "
               f"PSNR {np.mean([r['psnr'] for r in rows]):.2f} dB")
@@ -177,7 +177,7 @@ def _evaluate_learned(spec: str, images: list[tuple[str, Uint8Image]], out_dir: 
         data = _encode_learned(model, img)
         rec = _decode_learned(model, data)  # decode from the bytes alone, as a receiver would
         rows.append(_row(name, img, data, rec, model_id=model_id, family=info["family"],
-                         width=info["width"], lmbda=info["lmbda"], quality=quality,
+                         variant=info["variant"], width=info["width"], lmbda=info["lmbda"], quality=quality,
                          reading=info["reading"]))
     _write_csv(out_dir / f"{model_id}.csv", rows)
     print(f"{model_id}: bpp {np.mean([r['bpp'] for r in rows]):.4f} "

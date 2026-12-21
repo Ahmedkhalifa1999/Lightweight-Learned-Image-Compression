@@ -126,6 +126,8 @@ class ResultRow(TypedDict):
     image: str               # file stem, e.g. "kodim01"
     model_id: str            # "jpeg_q50", "bmshj2018-q3" or "w64_l0.0035_B"
     family: Literal["jpeg", "pretrained", "ours"]  # which kind of codec
+    variant: str | None      # a key of VARIANTS for ours; None otherwise. CSVs written before
+                             # variants existed lack this column (bdrate.py reads them as w<width>).
     width: int | None        # width tag for ours; None otherwise
     lmbda: float | None      # rate-distortion weight for learned models; None for JPEG
     quality: int | None      # JPEG quality, or pretrained quality; None for ours
