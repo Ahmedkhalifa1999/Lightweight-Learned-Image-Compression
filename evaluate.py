@@ -5,7 +5,8 @@
     python evaluate.py --dataset kodak --models runs/w64_l0.0035/B_weights.pth.tar
 
 Writes results/<dataset>/<model_id>.csv with common.CSV_COLUMNS, one row per image.
-Images: DATA_DIR/kodak/kodim01.png ... kodim24.png.
+Images: DATA_DIR/kodak/: kodim01.png ... kodim24.png, 768 x 512 (or 512 x 768) RGB.
+        DATA_DIR/tecnick/: 100 RGB images at 1200 x 1200, padded to 1216 x 1216.
 
 JPEG (M1): Pillow, quality 5-95 step 5, subsampling=2 (4:2:0), optimize=False;
            bytes = the whole file including headers.
