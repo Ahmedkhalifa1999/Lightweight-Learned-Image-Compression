@@ -7,9 +7,10 @@ Average bpp and each metric over images per model_id, then group into curves (4 
 "jpeg", "bmshj2018", and ours as "<variant>_<reading>": "w64_B", "t64_T", "w64m48_T", ...
 
 BD-rate (VCEG-M33): cubic fit of log(rate) vs distortion, over the overlapping range.
-Tables, for PSNR and MS-SSIM dB: every curve vs jpeg; and within each comparison group
+Tables, for PSNR and MS-SSIM dB: every curve vs jpeg; within each comparison group
 (GROUPS), every variant vs the group's anchor at the same reading:
-    width sweep: w32, w64, w96 vs w128;  ablation: w64m48, w64m192, t64 vs w64.
+    width sweep: w32, w64, w96 vs w128;  ablation: w64m48, w64m192, t64 vs w64;
+and the variants with the same latent channels M (SAME_M_PAIRS): w64m48 vs w32, w64m192 vs w128.
 Each BD-rate averages over its own quality range (where the two curves overlap), printed next
 to it: BD-rates over different ranges are not directly comparable (e.g. W32 reaches lower
 quality than W128, so "w32_T vs jpeg" covers only the low-quality end).
@@ -39,6 +40,9 @@ GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
 # Variant -> the variant it is compared against at the same reading (from GROUPS).
 ANCHORS: dict[str, str] = {v: anchor for anchor, variants in GROUPS.values()
                            for v in variants if v != anchor}
+# (anchor, test): variants with the same latent channels M and different filters N, compared
+# at the same reading. With the ablation, they separate the effect of N from that of M.
+SAME_M_PAIRS: tuple[tuple[str, str], ...] = (("w32", "w64m48"), ("w128", "w64m192"))
 
 
 class Point(TypedDict):
@@ -180,9 +184,10 @@ def bd_tables(dataset: str = "kodak") -> list[BDRow]:
 
     Reads results/<dataset>/*.csv, averages bpp and quality over images per model_id,
     and groups model_ids into curves: "jpeg", "bmshj2018", "w32_B", "t64_T", ...
-    Then compares, for both PSNR and MS-SSIM dB: every curve against "jpeg", and each
-    variant against its group's anchor (ANCHORS) at the same reading: w32_X, w64_X and
-    w96_X against w128_X; w64m48_X, w64m192_X and t64_X against w64_X.
+    Then compares, for both PSNR and MS-SSIM dB: every curve against "jpeg"; each variant
+    against its group's anchor (ANCHORS) at the same reading: w32_X, w64_X and w96_X against
+    w128_X, and w64m48_X, w64m192_X and t64_X against w64_X; and the pairs with the same
+    latent channels (SAME_M_PAIRS): w64m48_X against w32_X, and w64m192_X against w128_X.
 
     Args:
         dataset: Name of the results folder, e.g. "kodak" or "tecnick".
@@ -197,11 +202,13 @@ def bd_tables(dataset: str = "kodak") -> list[BDRow]:
     pairs: list[tuple[str, str]] = []
     if "jpeg" in curves:
         pairs += [("jpeg", name) for name in curves if name != "jpeg"]
+    same_m = {test: anchor for anchor, test in SAME_M_PAIRS}
     for name in curves:
         variant, _, reading = name.partition("_")
-        anchor = f"{ANCHORS[variant]}_{reading}" if variant in ANCHORS else None
-        if anchor in curves:
-            pairs.append((anchor, name))
+        for anchors in (ANCHORS, same_m):
+            anchor = f"{anchors[variant]}_{reading}" if variant in anchors else None
+            if anchor in curves:
+                pairs.append((anchor, name))
     rows: list[BDRow] = []
     for metric in METRICS:
         for anchor, test in pairs:

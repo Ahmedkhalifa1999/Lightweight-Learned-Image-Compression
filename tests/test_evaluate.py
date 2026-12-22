@@ -285,10 +285,11 @@ class BDRateTest(unittest.TestCase):
         for r in "BT":
             expected |= {(f"w128_{r}", f"{v}_{r}") for v in ("w32", "w64", "w96")}
             expected |= {(f"w64_{r}", f"{v}_{r}") for v in ("w64m48", "w64m192", "t64")}
+            expected |= {(f"w32_{r}", f"w64m48_{r}"), (f"w128_{r}", f"w64m192_{r}")}  # same M
         self.assertEqual(pairs, expected)
         self.assertEqual(len(rows), 2 * len(expected))  # PSNR and MS-SSIM dB
         values = {(r["anchor"], r["test"], r["metric"]): r["bd_rate"] for r in rows}
-        for v, anchor in bdrate.ANCHORS.items():
+        for v, anchor in [*bdrate.ANCHORS.items(), *((t, a) for a, t in bdrate.SAME_M_PAIRS)]:
             want = 100 * (self.SCALE[v] / self.SCALE[anchor] - 1)
             self.assertAlmostEqual(values[f"{anchor}_T", f"{v}_T", "psnr"], want, places=6)
         self.assertAlmostEqual(values["w128_B", "w32_B", "msssim_db"], 30.0, places=6)
