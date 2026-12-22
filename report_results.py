@@ -31,8 +31,11 @@ input pixel is multiplied into a k x k x C_out kernel), and GDN/IGDN as a 1 x 1 
 MACs / (H x W) of the input image, for a 768 x 512 Kodak image.
 
 Decode time: CPU at 4 threads (see decode_time() for why not torch's default), entropy
-decoding included (the bytes -> image path of evaluate.py). As in ELIC, the first 6 Kodak images are warm-up and the remaining 18
-are averaged. B and T models of a variant have the same architecture, so only T is timed.
+decoding included (the bytes -> image path of evaluate.py). The models are interleaved: in
+each of 5 rounds, every Kodak image is decoded by every model in turn (see decode_time() for
+why). A model's time is the median over the rounds of its mean over the last 18 images; as
+in ELIC, the first 6 are warm-up. B and T models of a variant have the same architecture, so
+only T is timed.
 """
 from __future__ import annotations
 
@@ -309,19 +312,33 @@ def tradeoff(res: Path, dataset: str = "kodak", metric: str = "psnr",
 
 # --- decode time and entropy estimate ----------------------------------------------------
 TIMING_THREADS = 4
+TIMING_ROUNDS = 5
 
 
-def decode_time(res: Path, threads: int = TIMING_THREADS) -> list[dict]:
-    """Encode/decode time per Kodak image at a fixed CPU thread count (one row per model).
+def decode_time(res: Path, threads: int = TIMING_THREADS, rounds: int = TIMING_ROUNDS) -> list[dict]:
+    """Decode time per Kodak image at a fixed CPU thread count (one row per model).
 
     Times the T checkpoints of every variant and the pretrained models; checkpoints not
-    downloaded yet are skipped. The thread count is fixed, and kept within the laptop's
-    6 P-cores (Core Ultra 7 255H: 6 P + 8 E + 2 LP-E cores, 16 vCPUs under WSL). torch's
-    default, one thread per vCPU, oversubscribes the machine: whenever another process runs,
-    one thread is descheduled and the rest spin at every barrier, which hits CompressAI's many
-    small entropy-model operations hardest. W128 decode measured 1040 ms at 16 threads vs
-    180-198 ms at 6-14 (before evaluate.py replaced GaussianConditional.build_indexes, 63
-    passes over the scale tensor, with one bucketize).
+    downloaded yet are skipped. Each image is encoded once per model (not timed). Then, in
+    each of `rounds` rounds, every image is decoded by every model in turn, the model that
+    goes first rotating from image to image. A model's time in a round is its mean over the
+    last 18 images (the first 6 are warm-up, as in ELIC); its decode_ms is the median over
+    the rounds, and decode_ms_rounds lists the round means.
+
+    Why interleaved: the laptop's speed drifts by up to ~50% for a minute or so at a time,
+    even with turbo boost off (probably Windows moving the VM's threads between P- and
+    E-cores). Timed one after another, each model got whatever speed the laptop had during
+    its turn: W64-M48 measured 104 ms in one run and 66-68 ms a few minutes later.
+    Interleaved, every model gets the same share of the slow and fast periods, and the
+    median discards rounds that a slow period hit.
+
+    The thread count is fixed, and kept within the laptop's 6 P-cores (Core Ultra 7 255H:
+    6 P + 8 E + 2 LP-E cores, 16 vCPUs under WSL). torch's default, one thread per vCPU,
+    oversubscribes the machine: whenever another process runs, one thread is descheduled and
+    the rest spin at every barrier, which hits CompressAI's many small entropy-model
+    operations hardest. W128 decode measured 1040 ms at 16 threads vs 180-198 ms at 6-14
+    (before evaluate.py replaced GaussianConditional.build_indexes, 63 passes over the scale
+    tensor, with one bucketize).
     """
     import evaluate as ev
     images = ev._load_images("kodak")
@@ -334,39 +351,54 @@ def decode_time(res: Path, threads: int = TIMING_THREADS) -> list[dict]:
     cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")),
                platform.processor())
     torch.set_num_threads(threads)
-    rows = []
+    # Encode every image once per model, and record the real and entropy-estimated rates.
+    models, infos, streams, real, est = [], [], [], [], []
     for spec in specs:
         model, info = common.load_model(spec)
-        dec, enc, est, real = [], [], [], []
-        for i, (_, img) in enumerate(images):
-            t0 = time.perf_counter()
-            data = ev._encode_learned(model, img)
-            t1 = time.perf_counter()
-            ev._decode_learned(model, data)
-            t2 = time.perf_counter()
+        data, r, e = [], [], []
+        for _, img in images:
+            data.append(ev._encode_learned(model, img))
             h, w = img.shape[:2]
             x = torch.from_numpy(img).permute(2, 0, 1).unsqueeze(0).float().div(255)
             x = torch.nn.functional.pad(x, ev._padding(h, w))
             with torch.inference_mode():
                 lik = model(x)["likelihoods"]
-            est.append(float(sum(-torch.log2(l).sum() for l in lik.values())) / (h * w))
-            real.append(8 * len(data) / (h * w))
-            if i >= WARMUP_IMAGES:
-                enc.append(t1 - t0)
-                dec.append(t2 - t1)
+            e.append(float(sum(-torch.log2(l).sum() for l in lik.values())) / (h * w))
+            r.append(8 * len(data[-1]) / (h * w))
+        models.append(model)
+        infos.append(info)
+        streams.append(data)
+        real.append(r)
+        est.append(e)
+    # Decode: every image with every model in turn, in each round.
+    n = len(models)
+    times = np.zeros((rounds, len(images), n))  # seconds
+    for rnd in range(rounds):
+        t_round = time.perf_counter()
+        for i in range(len(images)):
+            first = (rnd * len(images) + i) % n  # rotates, so no model always follows the same one
+            for k in [*range(first, n), *range(first)]:
+                t = time.perf_counter()
+                ev._decode_learned(models[k], streams[k][i])
+                times[rnd, i, k] = time.perf_counter() - t
+        print(f"  round {rnd + 1}/{rounds} took {time.perf_counter() - t_round:.0f} s", flush=True)
+    per_round = 1e3 * times[:, WARMUP_IMAGES:, :].mean(axis=1)  # (rounds, models), ms
+    rows = []
+    for k, info in enumerate(infos):
         rows.append({
             # The pretrained models have W128's architecture.
             "model_id": info["model_id"], "variant": info["variant"] or "w128",
             "lmbda": info["lmbda"],
-            "decode_ms": round(1e3 * np.mean(dec), 1), "decode_ms_std": round(1e3 * np.std(dec), 1),
-            "encode_ms": round(1e3 * np.mean(enc), 1),
-            "bpp_real": round(np.mean(real), 4), "bpp_entropy_estimate": round(np.mean(est), 4),
-            "real_vs_estimate_pct": round(100 * (np.mean(real) / np.mean(est) - 1), 2),
-            "cpu": cpu, "threads": threads,
-            "images_timed": len(dec),
+            "decode_ms": round(float(np.median(per_round[:, k])), 1),
+            "decode_ms_rounds": " ".join(f"{v:.1f}" for v in per_round[:, k]),
+            "bpp_real": round(np.mean(real[k]), 4), "bpp_entropy_estimate": round(np.mean(est[k]), 4),
+            "real_vs_estimate_pct": round(100 * (np.mean(real[k]) / np.mean(est[k]) - 1), 2),
+            "cpu": cpu, "threads": threads, "rounds": rounds,
+            "images_timed": len(images) - WARMUP_IMAGES,
         })
-        print(f"  {threads:>2} thr {info['model_id']:<16} decode {rows[-1]['decode_ms']:7.1f} ms  "
-              f"bpp real {rows[-1]['bpp_real']:.4f} est {rows[-1]['bpp_entropy_estimate']:.4f}")
+        print(f"  {threads:>2} thr {info['model_id']:<17} decode {rows[-1]['decode_ms']:7.1f} ms "
+              f"(rounds {rows[-1]['decode_ms_rounds']})  bpp real {rows[-1]['bpp_real']:.4f} "
+              f"est {rows[-1]['bpp_entropy_estimate']:.4f}")
     _write(res / "decode_time.csv", rows)
     return rows
 
