@@ -13,7 +13,8 @@ CSVs in <results-dir>/kodak/ and <results-dir>/tecnick/ (from evaluate.py), and 
     bdrate_<dataset>.csv   bdrate.bd_tables() with the quality range of each BD-rate
     complexity.csv         per variant: parameters, encoder/decoder kMAC/pixel (Kodak size)
     bdrate_vs_kmac_<dataset>_<metric>.csv  per variant at T: BD-rate against one anchor over
-                           one quality range, and decoder kMAC/pixel (see tradeoff())
+                           one quality range, and decoder kMAC/pixel; plus the pretrained
+                           models over the part of that range they reach (see tradeoff())
     decode_time.csv        per model: CPU decode time per Kodak image, entropy-estimated vs
                            real bpp
     reference_check.csv    our JPEG and pretrained curves against CompressAI's published
@@ -243,6 +244,11 @@ def tradeoff(res: Path, dataset: str = "kodak", metric: str = "psnr",
     29.1 dB on Kodak), so they cannot be compared with each other as they are. kMAC/pixel is
     complexity.csv's kmac_per_px_decoder (g_s + h_s). Variants without a T curve are left out.
 
+    The CSV also has a row for the pretrained models ("bmshj2018", W128's architecture), not
+    plotted: their curve starts at a higher quality than the T curves, so their BD-rate
+    covers only the part of the range their curve reaches (its own range_lo and range_hi).
+    BD-rates and ranges are written unrounded, as in bdrate_<dataset>.csv.
+
     Writes bdrate_vs_kmac_<dataset>_<metric>.csv and figures/bdrate_vs_kmac_<dataset>_<metric>.pdf.
 
     Raises:
@@ -278,8 +284,19 @@ def tradeoff(res: Path, dataset: str = "kodak", metric: str = "psnr",
         value = bdrate.bd_rate([p["bpp"] for p in a], [p[metric] for p in a],
                                [p["bpp"] for p in t], [p[metric] for p in t], rng=(lo, hi))
         rows.append({"variant": v, "reading": "T", "kmac_per_px_decoder": kmac[v],
-                     "anchor": anchor, "metric": metric, "bd_rate": round(value, 2),
-                     "range_lo": round(lo, 3), "range_hi": round(hi, 3)})
+                     "anchor": anchor, "metric": metric, "bd_rate": value,
+                     "range_lo": lo, "range_hi": hi})
+    pre = curves.get("bmshj2018")
+    if pre and "w128" in kmac:  # the pretrained models, over the part of the range they reach
+        p_lo = max(lo, min(p[metric] for p in pre))
+        p_hi = min(hi, max(p[metric] for p in pre))
+        if p_hi > p_lo:
+            value = bdrate.bd_rate([p["bpp"] for p in a], [p[metric] for p in a],
+                                   [p["bpp"] for p in pre], [p[metric] for p in pre],
+                                   rng=(p_lo, p_hi))
+            rows.append({"variant": "bmshj2018", "reading": "", "kmac_per_px_decoder": kmac["w128"],
+                         "anchor": anchor, "metric": metric, "bd_rate": value,
+                         "range_lo": p_lo, "range_hi": p_hi})
     stem = f"bdrate_vs_kmac_{dataset}_{metric}"
     _write(res / f"{stem}.csv", rows)
 
@@ -288,6 +305,8 @@ def tradeoff(res: Path, dataset: str = "kodak", metric: str = "psnr",
     fig, ax = plt.subplots(figsize=(5, 4))
     for r in rows:
         v = r["variant"]
+        if v not in VARIANTS:  # the pretrained row covers another range: not plotted
+            continue
         ax.plot(r["kmac_per_px_decoder"], r["bd_rate"], linestyle="", marker=MARKERS[v],
                 color=COLORS[v], markersize=7, label=LABELS[v])
     ax.set_xscale("log")
