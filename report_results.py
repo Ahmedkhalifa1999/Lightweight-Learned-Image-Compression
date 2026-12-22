@@ -17,6 +17,8 @@ CSVs in <results-dir>/kodak/ and <results-dir>/tecnick/ (from evaluate.py), and 
                            models over the part of that range they reach (see tradeoff())
     decode_time.csv        per model: CPU decode time per Kodak image, entropy-estimated vs
                            real bpp
+    index_saving.csv       one model per variant: decode time with CompressAI's computation
+                           of the scale-table indexes against one bucketize (see index_saving())
     reference_check.csv    our JPEG and pretrained curves against CompressAI's published
                            results, and BD-rates against the Balle and ELIC papers
     qualitative.csv        bpp and quality of every crop in the qualitative figures
@@ -58,8 +60,8 @@ from common import LAMBDAS, VARIANTS, build_model, run_name
 from plots import COLORS, LABELS, MARKERS
 from train import LR
 
-SECTIONS = ("training", "rd", "complexity", "tradeoff", "decode", "reference", "qualitative",
-            "curves")
+SECTIONS = ("training", "rd", "complexity", "tradeoff", "decode", "indexes", "reference",
+            "qualitative", "curves")
 DATASETS = ("kodak", "tecnick")
 WARMUP_IMAGES = 6
 KODAK_HW = (512, 768)
@@ -422,6 +424,68 @@ def decode_time(res: Path, threads: int = TIMING_THREADS, rounds: int = TIMING_R
     return rows
 
 
+# --- scale-table indexes: CompressAI's build_indexes() against one bucketize ------------
+INDEX_LAMBDA = 0.0067
+
+
+def index_saving(res: Path, threads: int = TIMING_THREADS, rounds: int = TIMING_ROUNDS,
+                 lmbda: float = INDEX_LAMBDA) -> list[dict]:
+    """Decode time with CompressAI's own decoding (GaussianConditional.build_indexes(), one
+    pass over the scale tensor per scale-table entry) against evaluate.py's (one bucketize).
+
+    One model per variant, its T checkpoint at lmbda, and the pretrained model of the same
+    lambda. Same protocol as decode_time(): each image is encoded once; in each round, every
+    image is decoded by every model in turn, with the two versions back to back in
+    alternating order; per model and version, the median over the rounds of the mean over the
+    last 18 images. The two versions must decode the same pixels.
+
+    Writes index_saving.csv.
+    """
+    import evaluate as ev
+    versions = {"compressai": ev._decompress_compressai, "bucketize": ev._decompress}
+    images = ev._load_images("kodak")
+    specs = [res / "runs" / run_name(v, lmbda) / "T_weights.pth.tar" for v in VARIANTS]
+    specs = [str(p) for p in specs if p.exists()]
+    specs.append(f"bmshj2018-q{LAMBDAS.index(lmbda) + 1}")
+    torch.set_num_threads(threads)
+    models, infos, streams = [], [], []
+    for spec in specs:
+        model, info = common.load_model(spec)
+        models.append(model)
+        infos.append(info)
+        streams.append([ev._encode_learned(model, img) for _, img in images])
+    n = len(models)
+    times = {v: np.zeros((rounds, len(images), n)) for v in versions}  # seconds
+    for rnd in range(rounds):
+        for i in range(len(images)):
+            first = (rnd * len(images) + i) % n  # rotates, as in decode_time()
+            for k in [*range(first, n), *range(first)]:
+                order = list(versions) if (rnd + i + k) % 2 == 0 else list(versions)[::-1]
+                out = {}
+                for v in order:
+                    t = time.perf_counter()
+                    out[v] = ev._decode_learned(models[k], streams[k][i], decompress=versions[v])
+                    times[v][rnd, i, k] = time.perf_counter() - t
+                if not np.array_equal(out["compressai"], out["bucketize"]):
+                    raise RuntimeError(f"{infos[k]['model_id']}: the two versions decode "
+                                       f"image {i} differently")
+        print(f"  round {rnd + 1}/{rounds}", flush=True)
+    median = {v: np.median(1e3 * t[:, WARMUP_IMAGES:, :].mean(axis=1), axis=0)
+              for v, t in times.items()}
+    rows = []
+    for k, info in enumerate(infos):
+        a, b = float(median["compressai"][k]), float(median["bucketize"][k])
+        rows.append({"model_id": info["model_id"], "variant": info["variant"] or "w128",
+                     "decode_ms_compressai": round(a, 1), "decode_ms_bucketize": round(b, 1),
+                     "saving_pct": round(100 * (1 - b / a), 1), "bit_exact": True,
+                     "threads": threads, "rounds": rounds,
+                     "images_timed": len(images) - WARMUP_IMAGES})
+        print(f"  {info['model_id']:<17} CompressAI {a:6.1f} ms  bucketize {b:6.1f} ms  "
+              f"saving {rows[-1]['saving_pct']:4.1f}%")
+    _write(res / "index_saving.csv", rows)
+    return rows
+
+
 # --- reference checks --------------------------------------------------------------------
 MIN_OVERLAP_DB = 1.0  # a BD-rate over less shared quality range than this is not reported
 
@@ -719,6 +783,8 @@ def main() -> None:
         qualitative(res)
     if "decode" in args.only:  # last: timing should run on an otherwise idle CPU
         decode_time(res)
+    if "indexes" in args.only:
+        index_saving(res)
 
 
 if __name__ == "__main__":

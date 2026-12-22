@@ -150,6 +150,9 @@ class EvaluateTest(unittest.TestCase):
                 ref = x_hat[0, :, top:top + h, left:left + w].clamp(0, 1).mul(255).round()
                 ref = ref.to(torch.uint8).permute(1, 2, 0).numpy()
                 np.testing.assert_array_equal(ev._decode_learned(model, data), ref)
+                # The CompressAI version that report_results.index_saving() times.
+                np.testing.assert_array_equal(
+                    ev._decode_learned(model, data, decompress=ev._decompress_compressai), ref)
 
     def test_bucketize_indexes(self) -> None:
         model = common.build_model("w64")

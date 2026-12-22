@@ -30,7 +30,7 @@ import math
 import os
 import struct
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 import numpy.typing as npt
@@ -134,9 +134,22 @@ def _decompress(model: ScaleHyperprior, strings: list[list[bytes]],
     return model.g_s(y_hat).clamp_(0, 1)
 
 
+def _decompress_compressai(model: ScaleHyperprior, strings: list[list[bytes]],
+                           shape: tuple[int, int]) -> torch.Tensor:
+    """CompressAI's own ScaleHyperprior.decompress(), with GaussianConditional.build_indexes():
+    the same x_hat as _decompress(). report_results.index_saving() times the two."""
+    return model.decompress(strings, shape)["x_hat"]
+
+
 @torch.inference_mode()
-def _decode_learned(model: ScaleHyperprior, data: bytes) -> Uint8Image:
-    """Inverse of _encode_learned: bitstream -> (H, W, 3) uint8 RGB."""
+def _decode_learned(model: ScaleHyperprior, data: bytes,
+                    decompress: Callable[[ScaleHyperprior, list[list[bytes]], tuple[int, int]],
+                                         torch.Tensor] = _decompress) -> Uint8Image:
+    """Inverse of _encode_learned: bitstream -> (H, W, 3) uint8 RGB.
+
+    decompress turns the strings into x_hat: _decompress() by default, or
+    _decompress_compressai() to time CompressAI's own decoding.
+    """
     h, w, ny, nz = HEADER.unpack_from(data)
     if len(data) != HEADER.size + ny + nz:
         raise ValueError(f"bitstream is {len(data)} bytes, header says {HEADER.size + ny + nz}")
@@ -145,7 +158,7 @@ def _decode_learned(model: ScaleHyperprior, data: bytes) -> Uint8Image:
     left, right, top, bottom = _padding(h, w)
     # z has the padded size divided by the total downsampling.
     z_shape = ((h + top + bottom) // PAD_MULTIPLE, (w + left + right) // PAD_MULTIPLE)
-    x_hat = _decompress(model, [[y_str], [z_str]], z_shape)
+    x_hat = decompress(model, [[y_str], [z_str]], z_shape)
     x_hat = x_hat[0, :, top:top + h, left:left + w].clamp(0, 1)
     return x_hat.mul(255).round().to(torch.uint8).permute(1, 2, 0).contiguous().numpy()
 
