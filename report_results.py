@@ -1,6 +1,6 @@
 """Report results that evaluate.py, bdrate.py and plots.py do not produce. OWNER: Ahmed.
 
-    python report_results.py --results-dir ../results --data-dir .. --refs refs
+    python report_results.py --results-dir ../results --data-dir ../data --refs refs
 
 Reads <results-dir>/runs/<run>/ (log.csv and the *_weights.pth.tar files) and the per-image
 CSVs in <results-dir>/kodak/ and <results-dir>/tecnick/ (from evaluate.py), and writes into
