@@ -588,7 +588,9 @@ def context_plot(res: Path, refs: Path) -> None:
     ax.set_ylabel("PSNR [dB]")
     ax.set_title("Kodak: after T, with published curves")
     ax.grid(True, alpha=0.3)
-    ax.legend(loc="lower right", fontsize="x-small")
+    # Below the axes, as in plots.py: inside, it would hide part of the JPEG curve.
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncols=3,
+              fontsize="x-small", frameon=False)
     fig.tight_layout()
     out = res / "figures" / "kodak_psnr_T_context.pdf"
     out.parent.mkdir(parents=True, exist_ok=True)
