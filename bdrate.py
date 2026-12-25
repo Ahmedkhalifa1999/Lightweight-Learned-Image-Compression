@@ -180,7 +180,7 @@ def bd_rate(rate_anchor: Sequence[float], dist_anchor: Sequence[float],
 
 
 def bd_tables(dataset: str = "kodak") -> list[BDRow]:
-    """Compute the M2 report's BD-rate tables from the per-image CSVs.
+    """Compute the BD-rate tables from the per-image CSVs.
 
     Reads results/<dataset>/*.csv, averages bpp and quality over images per model_id,
     and groups model_ids into curves: "jpeg", "bmshj2018", "w32_B", "t64_T", ...

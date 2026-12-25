@@ -8,16 +8,16 @@ Writes results/<dataset>/<model_id>.csv with common.CSV_COLUMNS, one row per ima
 Images: DATA_DIR/kodak/: kodim01.png ... kodim24.png, 768 x 512 (or 512 x 768) RGB.
         DATA_DIR/tecnick/: 100 RGB images at 1200 x 1200, padded to 1216 x 1216.
 
-JPEG (M1): Pillow, quality 5-95 step 5, subsampling=2 (4:2:0), optimize=False;
+JPEG:      Pillow, quality 5-95 step 5, subsampling=2 (4:2:0), optimize=False;
            bytes = the whole file including headers.
 Learned:   CPU only. Pad to a multiple of 64 with zeros, split evenly on both sides.
            Bytes = a small header (H, W, string lengths) + the y and z strings.
            Decode, remove padding, clamp, round to uint8. Decoding is ScaleHyperprior.decompress()
            with a faster build of the entropy-model indexes (see _build_indexes()); the
            decoded images are bit-exact with CompressAI's.
-Metrics (M1): bpp = 8 * bytes / (H * W) of the original image.
-              PSNR on 8-bit RGB. MS-SSIM on RGB (pytorch_msssim, data_range=255),
-              reported as -10 * log10(1 - MS-SSIM).
+Metrics:   bpp = 8 * bytes / (H * W) of the original image.
+           PSNR on 8-bit RGB. MS-SSIM on RGB (pytorch_msssim, data_range=255),
+           reported as -10 * log10(1 - MS-SSIM).
 """
 # Type hints are stored as text and not evaluated at runtime, so hints such as `int | None`
 # work on any Python 3 version.

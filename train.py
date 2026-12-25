@@ -2,7 +2,7 @@
 Start from CompressAI's examples/train.py.
 
     python train.py --variant w64 --lmbda 0.0035 --B 103924 --T-hours 4 [--resume]
-    python train.py --variant w64 --lmbda 0.0067 --time-minutes 30        # Week-4 timing
+    python train.py --variant w64 --lmbda 0.0067 --time-minutes 30        # timing
 
 --variant is a key of common.VARIANTS (w32, w64, w96, w128, w64m48, w64m192, t64).
 
@@ -15,13 +15,13 @@ they share the machine's CPUs the same way, and each gets half the data workers:
 Use the same --gpus for the timing as for the runs, so r_w is measured under the conditions
 the runs train in.
 
-Training (M1): Adam 1e-4, batch 8, random 256x256 crops from the DIV2K memmap (seed 0, no
+Training: Adam 1e-4, batch 8, random 256x256 crops from the DIV2K memmap (seed 0, no
 flips), loss = lambda * 255^2 * MSE + bpp. Aux loss: separate Adam at 1e-3; clip grad norm 1.0.
 
 Every 5,000 iterations, validate on the 100 crops in eval mode (rate from likelihoods) and log
 val loss, bpp, PSNR, iteration, elapsed_s, lr, it/s, GPU clock. Save runs/<run>/latest.pth.tar.
 
-LR schedule (M1): halve the LR when val loss hasn't improved by >= 0.1% for 5 validations.
+LR schedule: halve the LR when val loss hasn't improved by >= 0.1% for 5 validations.
 Converged: this happens again after the 3rd halving. Cap: 1e6 iterations.
 
 Checkpoints (keys in common.py):
@@ -29,11 +29,12 @@ Checkpoints (keys in common.py):
        defined as the iterations W128 completes in T, so W128 trained first and
        b_from_w128() read B for the other variants from its T checkpoints (103,924).
   T    when elapsed_s >= --T-hours (elapsed_s excludes validation and checkpoint writing)
-  end  converged or cap (--phase converge, M3)
+  end  converged or cap: with --phase converge, or in the first pass if the run converges
+       before B and T exist
   If training converges before B or T, the final state is also saved as that checkpoint.
   B, T and end also get <reading>_weights.pth.tar: the same model without the optimizer and
   scheduler states (common.Weights), a third of the size, for evaluation.
-First pass (M2) stops once both B and T exist.
+The first pass (--phase first, the default) stops once both B and T exist.
 
 Kaggle: refuse to run unless the GPU is TRAIN_GPU. --stop-after-hours saves latest and exits
 before the session limit. --resume continues from latest, elapsed_s included.
@@ -69,7 +70,7 @@ from torch.utils.data import DataLoader, Dataset
 from common import (DATA_DIR, LAMBDAS, RUNS_DIR, TRAIN_GPU, VARIANTS, Checkpoint, Reading,
                     Weights, build_model, run_name, seed_everything)
 
-# --- training settings (M1) -----------------------------------------------------------------
+# --- training settings ----------------------------------------------------------------------
 SEED = 0
 BATCH_SIZE = 8
 PATCH = 256                  # training crops are PATCH x PATCH
@@ -258,7 +259,7 @@ def _validate(model: ScaleHyperprior, lmbda: float, val: torch.Tensor) -> dict[s
 
 # --- LR schedule and stopping rule -----------------------------------------------------------
 def _make_scheduler(optimizer: torch.optim.Optimizer) -> ReduceLROnPlateau:
-    """M1's schedule: halve the LR after PLATEAU_PATIENCE validations in a row without a
+    """The LR schedule: halve the LR after PLATEAU_PATIENCE validations in a row without a
     PLATEAU_THRESHOLD relative improvement on the best val loss so far.
 
     torch cuts the LR once more than `patience` validations in a row are bad, so
@@ -282,7 +283,7 @@ def _schedule_step(scheduler: ReduceLROnPlateau, optimizer: torch.optim.Optimize
                    val_loss: float) -> bool:
     """Record one validation loss. Returns True when the run has converged.
 
-    Stopping rule (M1): converged on the next plateau after the MAX_HALVINGS-th halving.
+    Stopping rule: converged on the next plateau after the MAX_HALVINGS-th halving.
     That plateau is the one on which the scheduler halves the LR for the
     (MAX_HALVINGS + 1)-th time, so the run stops there. That last halving is undone, so the
     log and the end checkpoint show the LR the run actually trained with.
@@ -407,7 +408,7 @@ def train(variant: str, lmbda: float, B: int | None = None, T_hours: float | Non
             variants (see b_from_w128()).
         T_hours: Training time of the equal-time checkpoint, excluding validation and
             checkpoint writing. Required for phase="first".
-        phase: "first" for the M2 first pass, "converge" to train on toward convergence (M3).
+        phase: "first" for the first pass (B and T), "converge" to train on toward convergence.
         resume: Continue from latest.pth.tar (weights, optimizers, schedule, elapsed time).
         stop_after_hours: Wall-clock limit for this call, e.g. just under a Kaggle session.
         gpu: Which GPU to train on. To train two runs at once, use train_parallel().
@@ -587,7 +588,7 @@ def train(variant: str, lmbda: float, B: int | None = None, T_hours: float | Non
 
 def time_throughput(variant: str, lmbda: float = 0.0067, minutes: float = 30, gpu: int = 0,
                     num_workers: int | None = None) -> float:
-    """Measure training speed for the Week-4 timing.
+    """Measure training speed in iterations per second.
 
     Trains like train() but without validation or checkpoints, ignores the first
     2 minutes as warm-up, and measures over the rest. Also prints the GPU's mean SM clock
@@ -775,7 +776,7 @@ def b_from_w128(runs_dir: Path | None = None, lmbdas: Sequence[float] = LAMBDAS)
     B is defined as the iterations W128 completes in T hours (B = r_128 * T). Training W128
     first without B measures exactly that, under the real training conditions, so no separate
     timing run is needed. The mean over the lambdas evens out their small speed differences.
-    For the first-pass W128 runs it is 103,924, which the notebook uses for the new variants.
+    For the first-pass W128 runs it is 103,924, which the notebook uses for the other variants.
 
     Args:
         runs_dir: Folder holding the runs; default common.RUNS_DIR.

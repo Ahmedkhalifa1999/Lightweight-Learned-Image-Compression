@@ -1,4 +1,5 @@
-# Pinned for reproducibility (§9.3). Set torch/torchvision to Kaggle's preinstalled versions.
+# The versions we evaluated with. Training on Kaggle used its preinstalled packages, with
+# compressai and pytorch-msssim at these versions.
 torch==2.15.0
 torchvision==0.29.2
 compressai==1.2.8

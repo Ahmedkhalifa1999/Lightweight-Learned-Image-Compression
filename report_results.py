@@ -135,7 +135,7 @@ def training_summary(res: Path) -> list[dict]:
                 "gpu_name": t["gpu_name"],
                 "validation_overhead_pct": round(100 * (last["wall_s"] / last["elapsed_s"] - 1), 2),
             })
-    # Throughput drift against the other runs of the same variant (M1: flag > 10%).
+    # Throughput drift against the other runs of the same variant; over 10% is flagged.
     if not rows:
         raise FileNotFoundError(f"no run in {res / 'runs'} has its log.csv, B and T weights")
     groups = {v: [r for r in rows if r["variant"] == v] for v in VARIANTS}
