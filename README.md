@@ -17,6 +17,7 @@ CompressAI's pretrained `bmshj2018-hyperprior` models.
 | `bdrate.py` | Moatsm | BD-rate tables |
 | `plots.py` | Moatsm | RD curves |
 | `report_results.py` | Ahmed | Training summary, complexity, CPU timing, reference checks, qualitative crops, training curves |
+| `refs/` | Ahmed | Four Kodak reference curves copied from CompressAI's `results/image/kodak` (its license in `refs/LICENSE`), read by `report_results.py --refs refs` |
 
 Each file's docstring has its spec. Every script also works as an import:
 

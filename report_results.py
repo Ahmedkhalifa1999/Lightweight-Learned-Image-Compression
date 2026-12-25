@@ -1,6 +1,6 @@
 """Report results that evaluate.py, bdrate.py and plots.py do not produce. OWNER: Ahmed.
 
-    python report_results.py --results-dir ../results --data-dir .. --refs ../compressai/results/image/kodak
+    python report_results.py --results-dir ../results --data-dir .. --refs refs
 
 Reads <results-dir>/runs/<run>/ (log.csv and the *_weights.pth.tar files) and the per-image
 CSVs in <results-dir>/kodak/ and <results-dir>/tecnick/ (from evaluate.py), and writes into
@@ -755,7 +755,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--results-dir", type=Path, default=common.RESULTS_DIR)
     p.add_argument("--data-dir", type=Path, default=common.DATA_DIR, help="folder holding kodak/")
-    p.add_argument("--refs", type=Path, help="CompressAI's results/image/kodak folder")
+    p.add_argument("--refs", type=Path, help="folder with the CompressAI reference JSONs (refs/)")
     p.add_argument("--only", nargs="+", choices=SECTIONS, default=list(SECTIONS))
     args = p.parse_args()
     res = args.results_dir.resolve()
