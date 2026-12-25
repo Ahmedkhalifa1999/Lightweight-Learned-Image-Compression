@@ -57,7 +57,7 @@ from PIL import Image
 
 import common
 from common import LAMBDAS, VARIANTS, build_model, run_name
-from plots import COLORS, LABELS, MARKERS
+from plots import COLORS, DATASET_NAMES, LABELS, MARKERS
 from train import LR
 
 SECTIONS = ("training", "rd", "complexity", "tradeoff", "decode", "indexes", "reference",
@@ -315,10 +315,10 @@ def tradeoff(res: Path, dataset: str = "kodak", metric: str = "psnr",
     ax.set_xticks([2, 5, 10, 20, 50])
     ax.xaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
     ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-    ax.set_xlabel("decoder kMAC/pixel (g_s + h_s)")
+    ax.set_xlabel("decoder kMAC/pixel ($g_s + h_s$)")
     ax.set_ylabel(f"BD-rate vs {anchor_label} [%]")
-    ax.set_title(f"{dataset}, reading T; anchor {anchor_label}\n{METRIC_NAMES[metric]} range "
-                 f"{lo:.2f}-{hi:.2f} dB for every point", fontsize=9)
+    ax.set_title(f"{DATASET_NAMES.get(dataset, dataset)}: after T, anchor {anchor_label}\n"
+                 f"{METRIC_NAMES[metric]} range {lo:.2f}–{hi:.2f} dB for every point", fontsize=9)
     ax.grid(True, which="both", alpha=0.3)
     ax.legend(fontsize="small")
     fig.tight_layout()
@@ -586,7 +586,7 @@ def context_plot(res: Path, refs: Path) -> None:
     ax.set_ylim(23.5, 37)
     ax.set_xlabel("bpp")
     ax.set_ylabel("PSNR [dB]")
-    ax.set_title("kodak, reading T, with published curves")
+    ax.set_title("Kodak: after T, with published curves")
     ax.grid(True, alpha=0.3)
     ax.legend(loc="lower right", fontsize="x-small")
     fig.tight_layout()

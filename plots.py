@@ -34,6 +34,9 @@ MARKERS: dict[str, str] = {"w32": "o", "w64": "^", "w96": "v", "w128": "D",
                            "w64m48": "<", "w64m192": ">", "t64": "P"}
 LABELS: dict[str, str] = {"w32": "W32", "w64": "W64", "w96": "W96", "w128": "W128",
                           "w64m48": "W64-M48", "w64m192": "W64-M192", "t64": "T64"}
+# Names in the figure titles (report_results.py uses DATASET_NAMES too).
+DATASET_NAMES: dict[str, str] = {"kodak": "Kodak", "tecnick": "Tecnick"}
+GROUP_NAMES: dict[str, str] = {"width": "width sweep", "ablation": "ablation around W64"}
 # Curves drawn in every figure, before the group's variants: (curve name, label, style).
 BASELINES: tuple[tuple[str, str, dict], ...] = (
     ("jpeg", "JPEG 4:2:0", {"color": "black", "marker": ".", "linestyle": "--"}),
@@ -91,9 +94,12 @@ def plot_rd(dataset: str = "kodak", out_dir: str | Path | None = None) -> list[P
                 ax.set_ylim(min(ys) - y_pad, max(ys) + y_pad)
                 ax.set_xlabel("bpp")
                 ax.set_ylabel(ylabel)
-                ax.set_title(f"{dataset}, {group}, reading {reading}")
+                ax.set_title(f"{DATASET_NAMES.get(dataset, dataset)}: "
+                             f"{GROUP_NAMES.get(group, group)}, after {reading}")
                 ax.grid(True, alpha=0.3)
-                ax.legend(loc="lower right", fontsize="small")
+                # Below the axes: inside, it would hide part of Tecnick's JPEG curve.
+                ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncols=3,
+                          fontsize="small", frameon=False)
                 fig.tight_layout()
                 path = out / f"{dataset}_{group}_{metric}_{reading}.pdf"
                 fig.savefig(path)
