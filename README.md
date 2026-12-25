@@ -145,9 +145,10 @@ lines are prefixed `[gpu0]` / `[gpu1]`. Pair runs of the same variant, and keep 
 setup for the whole study.
 
 For evaluation, copy `B_weights.pth.tar`, `T_weights.pth.tar` and `log.csv` of each run to
-`results/runs/<run>/`. The weights files are the trained model without the optimizer states,
-a third of the size of `B.pth.tar` / `T.pth.tar`; `load_model()` reads either and gives the same
-model.
+`results/runs/<run>/`, and `end_weights.pth.tar` of a run that converged before T:
+`report_results.py` reads the iteration it converged at from it. The weights files are the
+trained model without the optimizer states, a third of the size of `B.pth.tar` / `T.pth.tar`;
+`load_model()` reads either and gives the same model.
 
 ## Evaluation
 
