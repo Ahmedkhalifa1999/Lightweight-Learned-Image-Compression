@@ -46,7 +46,6 @@ Each file's docstring has its spec. Every script also works as an import:
 | `time_throughput(variant, lmbda, minutes, gpu)` → it/s | `train.py` |
 | `time_throughput_parallel(variant, gpus, lmbda, minutes)` → it/s per GPU | `train.py` |
 | `b_from_w128(runs_dir)` → B | `train.py` |
-| `budget(H_hours, r_128, gpus, overhead_hours)` → (T_hours, B) | `train.py` |
 | `evaluate(models, dataset)` → rows | `evaluate.py` |
 | `bd_rate(...)`, `bd_tables(dataset)` → rows | `bdrate.py` |
 | `plot_rd(dataset)` → PDF paths | `plots.py` |
