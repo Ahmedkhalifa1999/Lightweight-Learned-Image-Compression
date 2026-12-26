@@ -57,7 +57,7 @@ from PIL import Image
 
 import common
 from common import LAMBDAS, VARIANTS, build_model, run_name
-from plots import COLORS, DATASET_NAMES, LABELS, MARKERS
+from plots import COLORS, LABELS, MARKERS
 from train import LR
 
 SECTIONS = ("training", "rd", "complexity", "tradeoff", "decode", "indexes", "reference",
@@ -233,18 +233,23 @@ def complexity(res: Path) -> list[dict]:
 
 # --- BD-rate against decoder complexity --------------------------------------------------
 TRADEOFF_ANCHOR = "jpeg"
-METRIC_NAMES = {"psnr": "PSNR", "msssim_db": "MS-SSIM"}
+# Shared y-range of the trade-off figures (bits needed, % of the anchor's), so that the
+# Kodak and Tecnick panels have the same scale; used only if every point fits.
+TRADEOFF_YLIM = (40.0, 55.0)
 
 
 def tradeoff(res: Path, dataset: str = "kodak", metric: str = "psnr",
              anchor: str = TRADEOFF_ANCHOR) -> list[dict]:
     """BD-rate against decoder kMAC/pixel, one point per variant at T, as in Yang et al. (2023).
 
-    Every BD-rate is against the same anchor curve and averaged over the same quality range:
-    the range shared by the anchor and all the variants' T curves, stated on the plot. The
-    BD-rates of bdrate_<dataset>.csv each cover their own pair's overlap (W32 stops at
-    29.1 dB on Kodak), so they cannot be compared with each other as they are. kMAC/pixel is
-    complexity.csv's kmac_per_px_decoder (g_s + h_s). Variants without a T curve are left out.
+    The figure plots 100 + BD-rate, the bits needed as a percentage of the anchor's, and joins
+    the width sweep with a line; the quality range is given in the report's caption.
+
+    Every BD-rate is against the same anchor curve and averaged over the same quality range: the
+    range shared by the anchor and all the variants' T curves. The BD-rates of
+    bdrate_<dataset>.csv each cover their own pair's overlap (W32 stops at 29.1 dB on Kodak), so
+    they cannot be compared with each other as they are. kMAC/pixel is complexity.csv's
+    kmac_per_px_decoder (g_s + h_s). Variants without a T curve are left out.
 
     The CSV also has a row for the pretrained models ("bmshj2018", W128's architecture), not
     plotted: their curve starts at a higher quality than the T curves, so their BD-rate
@@ -304,23 +309,27 @@ def tradeoff(res: Path, dataset: str = "kodak", metric: str = "psnr",
 
     anchor_label = {"jpeg": "JPEG 4:2:0", "bmshj2018": "bmshj2018 (pretrained)"}.get(
         anchor, LABELS.get(anchor.partition("_")[0], anchor))
+    # Plotted as bits needed relative to the anchor (100 + BD-rate), so every value is positive
+    # and lower is better; the width sweep is joined by a line to show the trend with cost.
     fig, ax = plt.subplots(figsize=(5, 4))
-    for r in rows:
-        v = r["variant"]
-        if v not in VARIANTS:  # the pretrained row covers another range: not plotted
-            continue
-        ax.plot(r["kmac_per_px_decoder"], r["bd_rate"], linestyle="", marker=MARKERS[v],
-                color=COLORS[v], markersize=7, label=LABELS[v])
+    plotted = {r["variant"]: r for r in rows if r["variant"] in VARIANTS}
+    sweep = [plotted[v] for v in WIDTH_SWEEP if v in plotted]
+    ax.plot([r["kmac_per_px_decoder"] for r in sweep], [100 + r["bd_rate"] for r in sweep],
+            color="0.6", linewidth=1, zorder=1)
+    for v, r in plotted.items():
+        ax.plot(r["kmac_per_px_decoder"], 100 + r["bd_rate"], linestyle="", marker=MARKERS[v],
+                color=COLORS[v], markersize=7, label=LABELS[v], zorder=2)
     ax.set_xscale("log")
     ax.set_xticks([2, 5, 10, 20, 50])
     ax.xaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
     ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
     ax.set_xlabel("decoder kMAC/pixel ($g_s + h_s$)")
-    ax.set_ylabel(f"BD-rate vs {anchor_label} [%]")
-    ax.set_title(f"{DATASET_NAMES.get(dataset, dataset)}: after T, anchor {anchor_label}\n"
-                 f"{METRIC_NAMES[metric]} range {lo:.2f}–{hi:.2f} dB for every point", fontsize=9)
+    ax.set_ylabel(f"bits needed, % of {anchor_label}'s (lower is better)")
+    ys = [100 + r["bd_rate"] for r in plotted.values()]
+    if TRADEOFF_YLIM[0] <= min(ys) and max(ys) <= TRADEOFF_YLIM[1]:
+        ax.set_ylim(*TRADEOFF_YLIM)
     ax.grid(True, which="both", alpha=0.3)
-    ax.legend(fontsize="small")
+    ax.legend(fontsize="small", loc="upper center", ncol=2)
     fig.tight_layout()
     out = res / "figures" / f"{stem}.pdf"
     out.parent.mkdir(parents=True, exist_ok=True)
