@@ -610,35 +610,27 @@ def context_plot(res: Path, refs: Path) -> None:
 
 
 # --- qualitative crops -------------------------------------------------------------------
-QUALITATIVE = {  # image -> (top, left) of a 192 x 192 crop
-    "kodim23": (60, 300),   # parrots: smooth gradients and fine feather texture
-    "kodim07": (140, 260),  # window and flowers: edges and texture
-    "kodim19": (300, 150),  # fence and lighthouse (portrait): thin parallel structures
-}
 CROP = 192
 TARGET_BPP = 0.33  # per method, the operating point nearest this rate is shown (JPEG's q10)
+# Target of kodim13. Its learned codecs' lowest operating points are 0.23-0.25 bpp and JPEG
+# cannot go below 0.29 bpp (quality 5), so 0.25 bpp shows every method at its lowest rate.
+# A target near 0.3 would move W32 to its second point (0.32 bpp).
+TEXTURE_BPP = 0.25
 # Variants shown, in panel order: the width sweep, with the tapered decoder next to W64.
 QUALITATIVE_VARIANTS = ("w32", "w64", "t64", "w96", "w128")
-# Failure cases: figure stem -> (image, (top, left) of the crop, caption). The target rate is
-# set in qualitative(). Check the crops visually when the checkpoints are in.
-FAILURE_CASES = {
-    # W32 at its highest lambda, where its quality saturates (29.1 dB on Kodak). The other
-    # methods are at their nearest operating point, not at the same rate (on kodim01 the wider
-    # models' nearest points use more bits than W32's), so each panel title gives its rate.
-    "failure_w32_top_rate": ("kodim01", (150, 280),
-                             "W32 at its highest rate; the other methods at the nearest rate"),
-    # Low rate on fine texture: the learned codecs smooth it away, JPEG blocks it.
-    "failure_texture": ("kodim13", (250, 100), "Fine texture at a low rate"),
+# image -> ((top, left) of a CROP x CROP crop, target bpp, rows of panels). One figure each.
+QUALITATIVE = {
+    # pebbles and water at a low rate: JPEG blocks the texture, the learned codecs smooth it
+    "kodim13": ((250, 100), TEXTURE_BPP, 2),
+    "kodim19": ((300, 150), TARGET_BPP, 1),  # fence and lighthouse: thin parallel structures
+    "kodim23": ((60, 300), TARGET_BPP, 1),   # parrots: smooth gradients and feather texture
+    "kodim07": ((140, 260), TARGET_BPP, 1),  # window and flowers: edges and texture
 }
-# Target of the texture case. On kodim13 the learned codecs' lowest operating points are
-# 0.23-0.25 bpp and JPEG cannot go below 0.29 bpp (quality 5), so 0.25 bpp shows every method
-# at its lowest rate. A target near 0.3 would move W32 to its second point (0.32 bpp).
-TEXTURE_BPP = 0.25
 
 
 def qualitative(res: Path) -> None:
-    """Crops of each method at the rate nearest a target, one figure per image of QUALITATIVE
-    and per FAILURE_CASES entry. Variants whose T checkpoints are missing are left out."""
+    """Crops of each method at T at the rate nearest a target, one figure per image of
+    QUALITATIVE. Variants whose T checkpoints are missing are left out."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -650,10 +642,10 @@ def qualitative(res: Path) -> None:
     for v in QUALITATIVE_VARIANTS:
         specs = [res / "runs" / run_name(v, l) / "T_weights.pth.tar" for l in LAMBDAS]
         if all(p.exists() for p in specs):
-            methods.append((f"{LABELS[v]} (T)", [str(p) for p in specs]))
+            methods.append((LABELS[v], [str(p) for p in specs]))
         else:
             print(f"  qualitative: {LABELS[v]} left out (T checkpoints missing)")
-    methods.append(("bmshj2018", [f"bmshj2018-q{q}" for q in range(1, 5)]))
+    methods.append(("Pretrained", [f"bmshj2018-q{q}" for q in range(1, 5)]))
     models = {}
 
     def code(spec: str, img: np.ndarray) -> tuple[float, np.ndarray]:
@@ -667,19 +659,9 @@ def qualitative(res: Path) -> None:
             rec = ev._decode_learned(models[spec], data)
         return 8 * len(data) / (img.shape[0] * img.shape[1]), rec
 
-    # figure stem -> (image, crop, target bpp, caption)
-    figures = {f"qualitative_{name}": (name, crop, TARGET_BPP, "")
-               for name, crop in QUALITATIVE.items()}
-    name, crop, caption = FAILURE_CASES["failure_w32_top_rate"]
-    w32_top = res / "runs" / run_name("w32", max(LAMBDAS)) / "T_weights.pth.tar"
-    if w32_top.exists():
-        figures[f"qualitative_failure_w32_top_rate_{name}"] = (
-            name, crop, code(str(w32_top), images[name])[0], caption)
-    name, crop, caption = FAILURE_CASES["failure_texture"]
-    figures[f"qualitative_failure_texture_{name}"] = (name, crop, TEXTURE_BPP, caption)
-
     rows = []
-    for stem, (name, (top, left), target, caption) in figures.items():
+    for name, ((top, left), target, nrows) in QUALITATIVE.items():
+        stem = f"qualitative_{name}"
         img = images[name]
         panels = [("Original", img, "")]
         for label, specs in methods:
@@ -694,13 +676,13 @@ def qualitative(res: Path) -> None:
             rows.append({"figure": stem, "image": name, "method": label,
                          "model": Path(spec).parent.name or spec, "target_bpp": round(target, 4),
                          "bpp": round(bpp, 4), "psnr": round(psnr, 2), "msssim_db": round(msssim_db, 2)})
-        fig, axes = plt.subplots(1, len(panels), figsize=(2.2 * len(panels), 2.75 + 0.25 * bool(caption)))
-        for ax, (label, im, sub) in zip(axes, panels):
+        ncols = -(-len(panels) // nrows)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(2.2 * ncols, 2.75 * nrows), squeeze=False)
+        for ax, (label, im, sub) in zip(axes.flat, panels):
             ax.imshow(im[top:top + CROP, left:left + CROP], interpolation="nearest")
             ax.set_title(label + ("\n" + sub if sub else "\n"), fontsize=8)
+        for ax in axes.flat:
             ax.axis("off")
-        if caption:
-            fig.suptitle(f"{caption} ({name}, target {target:.3f} bpp)", fontsize=9)
         fig.tight_layout()
         path = out_dir / f"{stem}.png"
         fig.savefig(path, dpi=200)
